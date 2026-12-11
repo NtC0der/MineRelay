@@ -758,13 +758,8 @@ async function checkInitialSetup() {
     }
 
     const uninitNotice = document.getElementById("cluster-uninit-notice");
-    if (!setup.initialized) {
-      uninitNotice.classList.remove("hidden");
-      switchAuthTab("login");
-    } else {
-      uninitNotice.classList.add("hidden");
-      switchAuthTab("login");
-    }
+    uninitNotice.classList.toggle("hidden", Boolean(setup.initialized));
+    switchAuthTab("login");
   } catch (err) {
     showToast(`Failed to connect to local server: ${err.message}`, "error");
   }
@@ -830,12 +825,11 @@ async function enterDashboard() {
   if (state.status) {
     renderStatusSummary(state.status);
   }
-
   refreshServerStatus();
   if (isAdmin) {
     loadAdminFiles("");
     loadAdminAccounts();
-    loadAdminProperties();
+    loadAdminProperties(true, state.status);
     loadAdminGamerules();
     loadAdminPlayers();
     loadAdminBackups();
@@ -845,8 +839,14 @@ async function enterDashboard() {
   connectEventStream();
   startUptimeTicker();
   if (state.pollTimer) clearInterval(state.pollTimer);
+  let idleTicks = 0;
   state.pollTimer = setInterval(() => {
-    if (!document.hidden) refreshServerStatus();
+    if (document.hidden || !state.token) return;
+    const idle = state.status?.localStatus === "idle" && !state.status?.lock?.isLocked;
+    // Heartbeats confirm connectivity only. Keep polling during transitions and for JVM player lists.
+    if (idle && !state.pendingAction && state.activeTabId !== "tab-players" && isSseHealthy() && ++idleTicks < 3) return;
+    idleTicks = 0;
+    refreshServerStatus();
   }, 5000);
   if (state.sseWatchdogTimer) clearInterval(state.sseWatchdogTimer);
   state.sseWatchdogTimer = setInterval(() => {
@@ -1093,9 +1093,17 @@ function handleClusterSnapshotOrLockTransition(summary) {
   }
 }
 
+function isSseHealthy() {
+  return Boolean(
+    state.sse &&
+    state.sse.readyState === EventSource.OPEN &&
+    state.lastSseEventAt > 0 &&
+    Date.now() - state.lastSseEventAt < 15000
+  );
+}
+
 function handleConsoleEpochTransition(incoming) {
   const lock = (incoming && incoming.lock) || {};
-  const env = (incoming && incoming.environment) || {};
   const isLocal = Boolean(incoming.isLocalMachineHosting || (incoming.localStatus && incoming.localStatus !== "idle"));
   const isRemote = Boolean(lock.isActivelyLocked && !isLocal);
   const activeEpoch = lock.lockEpoch ? String(lock.lockEpoch) : "";
@@ -1211,18 +1219,11 @@ function connectEventStream() {
           }
           renderPlayersTab(payload.data);
         }
-      } else if (payload.event === "lock_updated") {
+      } else if (payload.event === "lock_updated" || payload.event === "heartbeat") {
         if (state.pendingAction) return;
-        if (state.status && payload.data) {
-          applyRemoteLockStateToSummary(payload.data);
-          handleConsoleEpochTransition(state.status);
-          renderStatusSummary(state.status);
-          handleClusterSnapshotOrLockTransition(state.status);
-        }
-      } else if (payload.event === "heartbeat") {
-        if (state.pendingAction) return;
-        if (payload.data && payload.data.lock && state.status) {
-          applyRemoteLockStateToSummary(payload.data.lock);
+        const nextLock = payload.event === "lock_updated" ? payload.data : (payload.data && payload.data.lock);
+        if (state.status && nextLock) {
+          applyRemoteLockStateToSummary(nextLock);
           handleConsoleEpochTransition(state.status);
           renderStatusSummary(state.status);
           handleClusterSnapshotOrLockTransition(state.status);
@@ -1291,8 +1292,7 @@ async function refreshServerStatus() {
     if (summary.world) {
       renderWorldGeneratorInfo(summary.world);
     }
-    const tabPlayers = document.getElementById("tab-players");
-    if (tabPlayers && !tabPlayers.classList.contains("hidden") && state.account && state.account.role === "admin") {
+    if (state.activeTabId === "tab-players" && state.account && state.account.role === "admin") {
       loadAdminPlayers();
     }
   } catch (err) {
@@ -1670,7 +1670,7 @@ function renderStatusSummary(summary) {
       if (btnSyncNow) btnSyncNow.classList.add("hidden");
       if (btnRestart) btnRestart.classList.add("hidden");
       btnStop.classList.remove("hidden");
-      btnStop.textContent = "⏹ Stop & Sync World";
+      btnStop.textContent = st === "sync_failed" ? "Retry Stop & Sync" : "⏹ Stop & Sync World";
       btnStop.disabled = false;
     }
   } else if (isLockedByOther) {
@@ -2513,11 +2513,11 @@ function populateMcVersions(software, preferredVersion = "") {
   }
 }
 
-async function loadAdminProperties(includeVersions = true) {
+async function loadAdminProperties(includeVersions = true, cachedStatus = null) {
   try {
     const [propsRes, statusRes, versRes] = await Promise.all([
       apiFetch("/api/admin/properties"),
-      apiFetch("/api/server/status"),
+      cachedStatus ? Promise.resolve(cachedStatus) : apiFetch("/api/server/status"),
       includeVersions ? apiFetch("/api/admin/versions").catch(() => null) : Promise.resolve(null),
     ]);
     const p = propsRes.properties || {};
@@ -2783,7 +2783,7 @@ function renderPlayersTab(data) {
   applyRemoteAdminLockGuards(state.isRemoteHosting, (state.status && state.status.lock) || {}, (state.status && state.status.localStatus) || "idle");
 }
 
-window.triggerPlayerAction = async function (action, username, extra = {}) {
+async function triggerPlayerAction(action, username, extra = {}) {
   try {
     const res = await apiFetch("/api/admin/players", {
       method: "POST",
@@ -2796,7 +2796,7 @@ window.triggerPlayerAction = async function (action, username, extra = {}) {
     showToast(err.message, "error");
     return false;
   }
-};
+}
 
 async function loadAdminPlugins(searchQuery = null) {
   try {
@@ -2917,6 +2917,18 @@ function renderPluginCatalog(catalog) {
   applyRemoteAdminLockGuards(state.isRemoteHosting, (state.status && state.status.lock) || {}, (state.status && state.status.localStatus) || "idle");
 }
 
+function applyBackupUpdateResponse(res) {
+  if (res.status) {
+    state.status = res.status;
+    renderStatusSummary(res.status);
+  }
+  if (Array.isArray(res.backups)) {
+    renderBackupsList(res.backups);
+  } else {
+    loadAdminBackups();
+  }
+}
+
 async function loadAdminBackups() {
   try {
     const data = await apiFetch("/api/admin/backups");
@@ -2982,15 +2994,7 @@ function renderBackupsList(backups) {
               method: "POST",
               body: JSON.stringify({ name: b.name }),
             });
-            if (res.status) {
-              state.status = res.status;
-              renderStatusSummary(res.status);
-            }
-            if (Array.isArray(res.backups)) {
-              renderBackupsList(res.backups);
-            } else {
-              loadAdminBackups();
-            }
+            applyBackupUpdateResponse(res);
             const r = res.result || {};
             if (r.alreadyInCloud) {
               showToast(`'${b.name}' is already identical in Shared Drive.`, "info");
@@ -3036,15 +3040,7 @@ function renderBackupsList(backups) {
           });
           state.fileCache = {};
           state.currentFileDir = "";
-          if (res.status) {
-            state.status = res.status;
-            renderStatusSummary(res.status);
-          }
-          if (Array.isArray(res.backups)) {
-            renderBackupsList(res.backups);
-          } else {
-            loadAdminBackups();
-          }
+          applyBackupUpdateResponse(res);
           loadAdminProperties();
           loadAdminGamerules();
           loadAdminPlayers();
@@ -3548,22 +3544,17 @@ document.addEventListener("DOMContentLoaded", () => {
     };
     if (browseBtn) {
       browseBtn.addEventListener("click", async () => {
-        if (browseBtn.disabled) return;
-        const origText = browseBtn.textContent;
-        browseBtn.disabled = true;
-        browseBtn.textContent = "Opening Explorer...";
-        try {
-          const res = await apiFetch("/api/setup/browse-folder", { method: "POST" });
-          if (res.selectedPath) {
-            await applySyncDir(res.selectedPath);
-            showToast(`Selected Shared Sync Folder: ${res.selectedPath}`, "success");
+        await runWithButtonBusy(browseBtn, "Opening Explorer...", async () => {
+          try {
+            const res = await apiFetch("/api/setup/browse-folder", { method: "POST" });
+            if (res.selectedPath) {
+              await applySyncDir(res.selectedPath);
+              showToast(`Selected Shared Sync Folder: ${res.selectedPath}`, "success");
+            }
+          } catch (err) {
+            showToast(err.message, "error");
           }
-        } catch (err) {
-          showToast(err.message, "error");
-        } finally {
-          browseBtn.disabled = false;
-          browseBtn.textContent = origText;
-        }
+        });
       });
     }
     if (saveBtn) {
@@ -3692,31 +3683,28 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Start, Restart & Stop Hosting Buttons (Available to both Admin and Member accounts)
-  document.getElementById("btn-start-host").addEventListener("click", async () => {
+  async function runHostLifecycleAction(pendingAction, endpoint, onSuccess, { beforeStart, clearFileCache = false } = {}) {
     if (state.actionInFlight) return;
     state.actionInFlight = true;
-    state.dismissedStartupError = "";
-    state.pendingAction = "starting";
+    if (beforeStart) beforeStart();
+    state.pendingAction = pendingAction;
     state.pendingActionAt = Date.now();
     state.statusSeq++;
     if (state.status) {
       renderStatusSummary(state.status);
     }
     try {
-      const summary = await apiFetch("/api/server/start", { method: "POST" });
+      const summary = await apiFetch(endpoint, { method: "POST" });
       state.statusSeq++;
       state.pendingAction = null;
+      if (clearFileCache) state.fileCache = {};
       state.status = summary;
       renderStatusSummary(summary);
       handleClusterSnapshotOrLockTransition(summary);
       if (Array.isArray(summary.logs)) {
         renderAllConsoleLogs(summary.logs, { isSnapshot: true });
       }
-      if (summary.localStatus === "running") {
-        showToast("✅ Minecraft Server is ONLINE and ready to join!", "success");
-      } else {
-        showToast("Starting server & syncing files... Progress will stream live below!", "info");
-      }
+      if (onSuccess) onSuccess(summary);
     } catch (err) {
       state.pendingAction = null;
       showToast(err.message, "error");
@@ -3724,6 +3712,21 @@ document.addEventListener("DOMContentLoaded", () => {
     } finally {
       state.actionInFlight = false;
     }
+  }
+
+  document.getElementById("btn-start-host").addEventListener("click", () => {
+    runHostLifecycleAction(
+      "starting",
+      "/api/server/start",
+      (summary) => {
+        if (summary.localStatus === "running") {
+          showToast("✅ Minecraft Server is ONLINE and ready to join!", "success");
+        } else {
+          showToast("Starting server & syncing files... Progress will stream live below!", "info");
+        }
+      },
+      { beforeStart: () => { state.dismissedStartupError = ""; } }
+    );
   });
 
   const btnSyncNow = document.getElementById("btn-sync-now");
@@ -3757,67 +3760,31 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const btnRestartHost = document.getElementById("btn-restart-host");
   if (btnRestartHost) {
-    btnRestartHost.addEventListener("click", async () => {
-      if (state.actionInFlight) return;
-      state.actionInFlight = true;
-      state.pendingAction = "restarting";
-      state.pendingActionAt = Date.now();
-      state.statusSeq++;
-      if (state.status) {
-        renderStatusSummary(state.status);
-      }
-      try {
-        const summary = await apiFetch("/api/server/restart", { method: "POST" });
-        state.statusSeq++;
-        state.pendingAction = null;
-        state.status = summary;
-        renderStatusSummary(summary);
-        handleClusterSnapshotOrLockTransition(summary);
-        if (Array.isArray(summary.logs)) {
-          renderAllConsoleLogs(summary.logs, { isSnapshot: true });
-        }
-        showToast("Server restarted and world snapshot synced!", "success");
-      } catch (err) {
-        state.pendingAction = null;
-        showToast(err.message, "error");
-        refreshServerStatus();
-      } finally {
-        state.actionInFlight = false;
-      }
+    btnRestartHost.addEventListener("click", () => {
+      runHostLifecycleAction("restarting", "/api/server/restart", () => {
+        showToast("Server restart requested.", "info");
+      });
     });
   }
 
-  document.getElementById("btn-stop-host").addEventListener("click", async () => {
-    if (state.actionInFlight) return;
-    state.actionInFlight = true;
-    state.pendingAction = "stopping";
-    state.pendingActionAt = Date.now();
-    state.statusSeq++;
-    if (state.status) {
-      renderStatusSummary(state.status);
-    }
-    try {
-      const summary = await apiFetch("/api/server/stop", { method: "POST" });
-      state.statusSeq++;
-      state.pendingAction = null;
-      state.fileCache = {};
-      state.status = summary;
-      renderStatusSummary(summary);
-      handleClusterSnapshotOrLockTransition(summary);
-      if (Array.isArray(summary.logs)) {
-        renderAllConsoleLogs(summary.logs, { isSnapshot: true });
-      }
-      showToast("Server stopped, world synced to Shared Folder, and host lock released!", "success");
-      if (state.account && state.account.role === "admin") {
-        loadAdminBackups();
-      }
-    } catch (err) {
-      state.pendingAction = null;
-      showToast(err.message, "error");
-      refreshServerStatus();
-    } finally {
-      state.actionInFlight = false;
-    }
+  document.getElementById("btn-stop-host").addEventListener("click", () => {
+    runHostLifecycleAction(
+      "stopping",
+      "/api/server/stop",
+      (summary) => {
+        if (summary.lock?.status === "sync_failed" || summary.lock?.isLocked) {
+          showToast(summary.lastError || "Host lock still held. Check sync status before hosting again.", "error");
+        } else if (summary.lastError) {
+          showToast(summary.lastError, "error");
+        } else {
+          showToast("Server stopped and host lock released. Wait for Drive to finish syncing before switching PCs.", "success");
+        }
+        if (state.account && state.account.role === "admin") {
+          loadAdminBackups();
+        }
+      },
+      { clearFileCache: true }
+    );
   });
 
   // Navigation Tabs
@@ -3920,44 +3887,42 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  async function sendConsoleCommand(command) {
+    if (state.isRemoteHosting) {
+      showToast("Cannot send console commands while another PC is actively hosting.", "error");
+      return false;
+    }
+    try {
+      await apiFetch("/api/admin/console", {
+        method: "POST",
+        body: JSON.stringify({ command }),
+      });
+      return true;
+    } catch (err) {
+      showToast(err.message, "error");
+      return false;
+    }
+  }
+
   document.getElementById("form-console-cmd").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const inp = document.getElementById("input-console-cmd");
+    const cmd = inp.value.trim();
+    if (!cmd) return;
     if (state.isRemoteHosting) {
       showToast("Cannot send console commands while another PC is actively hosting.", "error");
       return;
     }
-    const inp = document.getElementById("input-console-cmd");
-    const cmd = inp.value.trim();
-    if (!cmd) return;
     state.cmdHistory.push(cmd);
     state.cmdHistoryIdx = -1;
     inp.value = "";
-    try {
-      await apiFetch("/api/admin/console", {
-        method: "POST",
-        body: JSON.stringify({ command: cmd }),
-      });
-    } catch (err) {
-      showToast(err.message, "error");
-    }
+    await sendConsoleCommand(cmd);
   });
 
   // Quick Console Command Buttons
   document.querySelectorAll(".quick-cmd").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      if (state.isRemoteHosting) {
-        showToast("Cannot send console commands while another PC is actively hosting.", "error");
-        return;
-      }
-      const cmd = btn.getAttribute("data-cmd");
-      try {
-        await apiFetch("/api/admin/console", {
-          method: "POST",
-          body: JSON.stringify({ command: cmd }),
-        });
-      } catch (err) {
-        showToast(err.message, "error");
-      }
+    btn.addEventListener("click", () => {
+      sendConsoleCommand(btn.getAttribute("data-cmd"));
     });
   });
 
@@ -4306,37 +4271,33 @@ document.addEventListener("DOMContentLoaded", () => {
         backupExisting: backupChk ? backupChk.checked : true,
       };
 
-      const origText = btnConfirmYes.textContent;
-      btnConfirmYes.disabled = true;
-      btnConfirmYes.textContent = "⏳ Generating New World Map...";
-      try {
-        const res = await apiFetch("/api/admin/world/reset", {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-        if (confirmBox) confirmBox.classList.add("hidden");
-        pendingWorldResetMode = null;
-        if (seedInp && res.seed) {
-          seedInp.value = String(res.seed);
+      await runWithButtonBusy(btnConfirmYes, "⏳ Generating New World Map...", async () => {
+        try {
+          const res = await apiFetch("/api/admin/world/reset", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          if (confirmBox) confirmBox.classList.add("hidden");
+          pendingWorldResetMode = null;
+          if (seedInp && res.seed) {
+            seedInp.value = String(res.seed);
+          }
+          renderWorldGeneratorInfo(res.world, res.properties || {}, true);
+          if (res.status) {
+            renderStatusSummary(res.status);
+          }
+          if (res.backupFile) {
+            loadAdminBackups().catch(() => {});
+          }
+          const msg =
+            res.mode === "random"
+              ? `Generated new random world map (Seed: ${res.seed})!`
+              : `Generated new world map with seed '${res.seed}'!`;
+          showToast(msg, "success");
+        } catch (err) {
+          showToast(err.message, "error");
         }
-        renderWorldGeneratorInfo(res.world, res.properties || {}, true);
-        if (res.status) {
-          renderStatusSummary(res.status);
-        }
-        if (res.backupFile) {
-          loadAdminBackups().catch(() => {});
-        }
-        const msg =
-          res.mode === "random"
-            ? `Generated new random world map (Seed: ${res.seed})!`
-            : `Generated new world map with seed '${res.seed}'!`;
-        showToast(msg, "success");
-      } catch (err) {
-        showToast(err.message, "error");
-      } finally {
-        btnConfirmYes.disabled = false;
-        btnConfirmYes.textContent = origText;
-      }
+      });
     });
   }
 
@@ -4404,7 +4365,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const user = inp.value.trim();
     if (!user) return;
     await runWithButtonBusy(submitBtn, "Adding...", async () => {
-      const ok = await window.triggerPlayerAction("op", user);
+      const ok = await triggerPlayerAction("op", user);
       if (ok) inp.value = "";
     });
   });
@@ -4416,7 +4377,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const user = inp.value.trim();
     if (!user) return;
     await runWithButtonBusy(submitBtn, "Adding...", async () => {
-      const ok = await window.triggerPlayerAction("whitelist_add", user);
+      const ok = await triggerPlayerAction("whitelist_add", user);
       if (ok) inp.value = "";
     });
   });
@@ -4571,36 +4532,27 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("form-create-backup").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const formEl = e.currentTarget;
-    const submitBtn = formEl.querySelector("button[type='submit']");
-    const origText = submitBtn ? submitBtn.textContent : "";
-    if (submitBtn) {
-      submitBtn.disabled = true;
-      submitBtn.textContent = "⏳ Creating Snapshot...";
-    }
+    const submitBtn = e.currentTarget.querySelector("button[type='submit']");
     const label = document.getElementById("input-backup-label").value.trim() || "manual";
     const scopeEl = document.getElementById("input-backup-scope");
     const scope = scopeEl && scopeEl.value === "cloud" ? "cloud" : "local";
-    try {
-      const res = await apiFetch("/api/admin/backups", {
-        method: "POST",
-        body: JSON.stringify({ label, scope }),
-      });
-      renderBackupsList(res.backups || []);
-      showToast(
-        scope === "cloud"
-          ? "Created world snapshot backup in Shared Cloud Folder!"
-          : "Created fast local world snapshot backup on this PC!",
-        "success"
-      );
-    } catch (err) {
-      showToast(err.message, "error");
-    } finally {
-      if (submitBtn) {
-        submitBtn.disabled = false;
-        submitBtn.textContent = origText;
+    await runWithButtonBusy(submitBtn, "⏳ Creating Snapshot...", async () => {
+      try {
+        const res = await apiFetch("/api/admin/backups", {
+          method: "POST",
+          body: JSON.stringify({ label, scope }),
+        });
+        renderBackupsList(res.backups || []);
+        showToast(
+          scope === "cloud"
+            ? "Created world snapshot backup in Shared Cloud Folder!"
+            : "Created fast local world snapshot backup on this PC!",
+          "success"
+        );
+      } catch (err) {
+        showToast(err.message, "error");
       }
-    }
+    });
   });
 
   const btnPushAllLocal = document.getElementById("btn-push-all-local-backups");
@@ -4612,15 +4564,7 @@ document.addEventListener("DOMContentLoaded", () => {
             method: "POST",
             body: JSON.stringify({ all: true }),
           });
-          if (res.status) {
-            state.status = res.status;
-            renderStatusSummary(res.status);
-          }
-          if (Array.isArray(res.backups)) {
-            renderBackupsList(res.backups);
-          } else {
-            loadAdminBackups();
-          }
+          applyBackupUpdateResponse(res);
           const r = res.result || {};
           const pushedCnt = Number(r.pushedCount || 0);
           const skippedCnt = Number(r.skippedCount || 0);

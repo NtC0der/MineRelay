@@ -47,6 +47,7 @@ class SyncEngine:
         self.base_data_dir.mkdir(parents=True, exist_ok=True)
         self.local_config_path = self.base_data_dir / "local-config.json"
         self.sync_state_path = self.base_data_dir / ".sync-state.json"
+        self.session_path = self.base_data_dir / ".hosting-session.json"
         self.runtime_dir = self.base_data_dir / "runtime-server"
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.local_backups_dir = self.base_data_dir / "backups"
@@ -103,6 +104,10 @@ class SyncEngine:
 
         self.local_config = self._load_local_config()
         self._ensure_shared_dirs()
+        try:
+            self._recover_publication()
+        except (OSError, RuntimeError) as exc:
+            self._emit("sync_error", {"message": str(exc)})
         self._init_snapshot_mtime()
 
     def _save_sync_state(
@@ -328,12 +333,26 @@ class SyncEngine:
         return False
 
     @classmethod
-    def _zip_write_file(cls, zf: zipfile.ZipFile, src_file: Path, arcname: str) -> None:
-        ext = Path(arcname).suffix.lower()
-        if ext in cls.STORED_EXTENSIONS:
-            zf.write(src_file, arcname=arcname, compress_type=zipfile.ZIP_STORED)
-        else:
-            zf.write(src_file, arcname=arcname, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+    def _zip_write_file(
+        cls, zf: zipfile.ZipFile, src_file: Path, arcname: str,
+        expected: Optional[Dict[str, Any]] = None, delta: bool = False,
+    ) -> None:
+        # Region files have 4 KiB sector padding. Compress changed regions on
+        # the upload path while keeping local backups and base snapshots fast.
+        ext = src_file.suffix.lower()
+        stored = ext in cls.STORED_EXTENSIONS and not (delta and ext in (".mca", ".mcr"))
+        if expected is None:
+            method = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+            zf.write(src_file, arcname=arcname, compress_type=method, compresslevel=1)
+            return
+        digest = hashlib.sha256()
+        member = zipfile.ZipInfo.from_file(src_file, arcname) if stored else arcname
+        with src_file.open("rb") as src, zf.open(member, "w", force_zip64=expected["size"] >= 2**31) as dst:
+            while chunk := src.read(1024 * 1024):
+                digest.update(chunk)
+                dst.write(chunk)
+        if digest.hexdigest() != expected["sha256"]:
+            raise RuntimeError(f"File changed while creating snapshot: {arcname}. Retry sync.")
 
     def _fast_file_sha256(self, abs_path: Path, rel_posix: str, now: Optional[float] = None) -> Tuple[str, int]:
         st = abs_path.stat()
@@ -615,108 +634,35 @@ class SyncEngine:
         details = self.get_cloud_transfer_details()
         return str(details["message"]) if details.get("active") else None
 
-    def _move_or_copy_to_cloud(self, src_path: Path, dst_path: Path, is_immutable: bool = False) -> None:
-        """
-        Places a completed local temp archive into the cloud sync folder atomically when possible.
-        For immutable archives (deltas, backups), prefers instant os.replace / move before copying.
-        For latest-server.zip, tries atomic os.replace first (with retry) and falls back to
-        in-place preservation copy if cross-device or Drive holds an active handle.
-        """
+    def _move_or_copy_to_cloud(self, src_path: Path, dst_path: Path) -> None:
+        """Publish a complete file, including across volumes. Never truncate a live archive."""
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         self._evict_archive_hash_cache(src_path)
         self._evict_archive_hash_cache(dst_path)
-        for attempt in range(4):
-            try:
-                os.replace(src_path, dst_path)
-                self._evict_archive_hash_cache(dst_path)
-                return
-            except OSError as e:
-                import errno
-                if getattr(e, "errno", None) == errno.EXDEV:
-                    break
-                if attempt < 3:
-                    time.sleep(0.12 * (attempt + 1))
-
-        if is_immutable:
-            tmp_dst = dst_path.parent / f".{dst_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-            try:
-                shutil.copyfile(src_path, tmp_dst)
-                os.replace(tmp_dst, dst_path)
-                self._evict_archive_hash_cache(dst_path)
-                return
-            except OSError:
-                pass
-            finally:
-                try:
-                    if tmp_dst.exists():
-                        tmp_dst.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        self._copy_file_preserving_cloud_id(src_path, dst_path)
-
-    def _copy_file_preserving_cloud_id(self, src_path: Path, dst_path: Path) -> None:
-        """
-        Copies `src_path` to `dst_path`, updating `dst_path` in-place when it already exists so
-        Google Drive preserves the existing Cloud File ID inside shared folders instead of orphaning duplicates.
-        """
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        self._evict_archive_hash_cache(dst_path)
-        last_err: Optional[Exception] = None
-        if dst_path.exists():
-            for attempt in range(6):
-                try:
-                    with open(src_path, "rb") as fsrc, open(dst_path, "r+b") as fdst:
-                        fdst.seek(0)
-                        shutil.copyfileobj(fsrc, fdst, length=1024 * 1024)
-                        fdst.truncate()
-                        fdst.flush()
-                        os.fsync(fdst.fileno())
-                    self._evict_archive_hash_cache(dst_path)
-                    return
-                except PermissionError as e:
-                    last_err = e
-                    try:
-                        os.chmod(dst_path, stat.S_IWRITE | stat.S_IREAD)
-                    except OSError:
-                        pass
-                    time.sleep(0.15 * (attempt + 1))
-                except OSError as e:
-                    last_err = e
-                    time.sleep(0.15 * (attempt + 1))
-        tmp_dst = dst_path.parent / f".{dst_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
         try:
-            shutil.copyfile(src_path, tmp_dst)
+            os.replace(src_path, dst_path)
+        except OSError:
+            self._copy_file_atomically(src_path, dst_path)
+
+    def _copy_file_atomically(self, src_path: Path, dst_path: Path) -> None:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst_path.with_name(f".{dst_path.name}.tmp.{secrets.token_hex(8)}")
+        try:
+            with src_path.open("rb") as src, tmp.open("xb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
             for attempt in range(6):
                 try:
-                    os.replace(tmp_dst, dst_path)
+                    os.replace(tmp, dst_path)
                     self._evict_archive_hash_cache(dst_path)
                     return
-                except PermissionError as e:
-                    last_err = e
-                    try:
-                        if dst_path.exists():
-                            os.chmod(dst_path, stat.S_IWRITE | stat.S_IREAD)
-                    except OSError:
-                        pass
+                except OSError:
+                    if attempt == 5:
+                        raise
                     time.sleep(0.15 * (attempt + 1))
-                except OSError as e:
-                    last_err = e
-                    time.sleep(0.15 * (attempt + 1))
-            try:
-                if dst_path.exists():
-                    os.chmod(dst_path, stat.S_IWRITE | stat.S_IREAD)
-            except OSError:
-                pass
-            shutil.copyfile(tmp_dst, dst_path)
-            self._evict_archive_hash_cache(dst_path)
-        except OSError as e:
-            raise last_err or e
         finally:
-            try:
-                if tmp_dst.exists():
-                    tmp_dst.unlink(missing_ok=True)
-            except OSError:
-                pass
+            tmp.unlink(missing_ok=True)
 
     def _read_sync_manifest(self) -> Optional[Dict[str, Any]]:
         data = self._read_json_safe(self.sync_manifest_path)
@@ -724,9 +670,85 @@ class SyncEngine:
             return None
         return data
 
+    def _recover_publication(self) -> None:
+        """Undo only files written by this PC while the previous manifest is still current."""
+        journal = self.base_data_dir / ".snapshot-rollback"
+        record = journal / "pending.json"
+        if not record.exists():
+            return
+        pending = self._read_json_safe(record)
+        if not isinstance(pending, dict) or pending.get("folder") != str(self.snapshots_dir):
+            raise RuntimeError(f"Check interrupted snapshot publication in {journal} before syncing.")
+        current = self._read_sync_manifest()
+        if current == pending["previous"]:
+            if current is None and (self.sync_manifest_path.exists() or not self.snapshots_dir.is_dir()):
+                raise RuntimeError(f"Cannot verify shared manifest. Previous files retained in {journal}.")
+            for target in (self.latest_snapshot_path, self.file_index_path):
+                expected = pending["written"].get(target.name)
+                if not expected:
+                    continue
+                saved = journal / target.name
+                if target.exists() and self._sha256_file(target) != expected:
+                    continue
+                if saved.exists():
+                    self._copy_file_atomically(saved, target)
+                elif target.name in pending["absent"]:
+                    target.unlink(missing_ok=True)
+                else:
+                    raise RuntimeError(f"Missing rollback file {saved}")
+            self._last_verified_base_sig = (0.0, -1, "")
+        elif not current or current.get("snapshotSeq", 0) <= (pending["previous"] or {}).get("snapshotSeq", 0):
+            raise RuntimeError(f"Shared snapshot changed. Previous files retained in {journal}.")
+        record.unlink()
+        shutil.rmtree(journal, ignore_errors=True)
+
+    def _publish_snapshot(
+        self, previous: Optional[Dict[str, Any]], index: Dict[str, Any],
+        base: Optional[Path], check: Callable[[], None], **metadata: Any,
+    ) -> Dict[str, Any]:
+        """Keep older clients' fixed paths, with local rollback until the manifest commits."""
+        journal = self.base_data_dir / ".snapshot-rollback"
+        if (journal / "pending.json").exists():
+            raise RuntimeError(f"Unfinished publication in {journal}. Restart MineRelay to recover.")
+        journal.mkdir(exist_ok=True)
+        index_bytes = json.dumps(index, separators=(",", ":")).encode("utf-8")
+        index_hash = hashlib.sha256(index_bytes).hexdigest()
+        metadata["extra"]["fileIndexSha256"] = index_hash
+        written = {self.file_index_path.name: index_hash}
+        if base:
+            written[self.latest_snapshot_path.name] = metadata["sha256_hex"]
+        absent = []
+        check()
+        for name in written:
+            target = self.snapshots_dir / name
+            saved = journal / name
+            saved.unlink(missing_ok=True)
+            if not target.exists():
+                absent.append(name)
+            else:
+                try:
+                    os.link(target, saved)
+                except OSError:
+                    self._copy_file_atomically(target, saved)
+        self._write_json_atomic(journal / "pending.json", {
+            "folder": str(self.snapshots_dir), "previous": previous, "written": written, "absent": absent,
+        })
+        try:
+            check()
+            if base:
+                self._move_or_copy_to_cloud(base, self.latest_snapshot_path)
+            self._write_bytes_atomic(self.file_index_path, index_bytes)
+            check()
+            manifest = self._write_sync_manifest(**metadata)
+        except Exception:
+            self._recover_publication()
+            raise
+        shutil.rmtree(journal, ignore_errors=True)
+        self._last_sync_stats = metadata["extra"]["lastSyncStats"]
+        return manifest
+
     def _write_sync_manifest(
         self,
-        zip_path: Path,
         sha256_hex: str,
         size_bytes: int,
         file_count: int,
@@ -739,7 +761,9 @@ class SyncEngine:
         prev_seq = int(prev.get("snapshotSeq", 0)) if prev else 0
         exp_seq, _, _ = self.get_expected_snapshot_state()
         base_seq = max(prev_seq, self._last_synced_manifest_seq, exp_seq)
-        next_seq = snapshot_seq if snapshot_seq is not None and snapshot_seq > base_seq else (base_seq + 1)
+        if snapshot_seq is not None and snapshot_seq <= base_seq:
+            raise HostLockConflictError("Another host published a newer snapshot.")
+        next_seq = snapshot_seq or (base_seq + 1)
         manifest: Dict[str, Any] = {
             "snapshotSeq": next_seq,
             "sha256": sha256_hex,
@@ -753,7 +777,7 @@ class SyncEngine:
         }
         if extra:
             manifest.update(extra)
-        self._write_json_atomic(self.sync_manifest_path, manifest, in_place_if_exists=True)
+        self._write_json_atomic(self.sync_manifest_path, manifest)
         return manifest
 
     def _load_released_epochs(self) -> set:
@@ -1070,16 +1094,16 @@ class SyncEngine:
                                 try:
                                     if c_index_path.exists() and c_manifest.get("fileIndexSha256"):
                                         if self._sha256_file(c_index_path).lower() == str(c_manifest["fileIndexSha256"]).lower():
-                                            self._copy_file_preserving_cloud_id(c_index_path, self.file_index_path)
+                                            self._copy_file_atomically(c_index_path, self.file_index_path)
                                     if c_zip_path.exists() and c_hash and self._sha256_file(c_zip_path).lower() == c_hash:
-                                        self._copy_file_preserving_cloud_id(c_zip_path, self.latest_snapshot_path)
-                                        self._write_json_atomic(self.sync_manifest_path, c_manifest, in_place_if_exists=True)
+                                        self._copy_file_atomically(c_zip_path, self.latest_snapshot_path)
+                                        self._write_json_atomic(self.sync_manifest_path, c_manifest)
                                         manifest = c_manifest
                                     elif c_mode == "delta" and (
                                         (self.latest_snapshot_path.exists() and self._sha256_file(self.latest_snapshot_path).lower() == c_hash)
                                         or not c_hash
                                     ):
-                                        self._write_json_atomic(self.sync_manifest_path, c_manifest, in_place_if_exists=True)
+                                        self._write_json_atomic(self.sync_manifest_path, c_manifest)
                                         manifest = c_manifest
                                 except OSError:
                                     pass
@@ -1201,7 +1225,7 @@ class SyncEngine:
                                             if zcand.is_file() and snap_conflict_re.match(zcand.name):
                                                 try:
                                                     if (cm_base_size < 0 or zcand.stat().st_size == cm_base_size) and self._sha256_file(zcand).lower() == cm_base_hash:
-                                                        self._copy_file_preserving_cloud_id(zcand, self.latest_snapshot_path)
+                                                        self._copy_file_atomically(zcand, self.latest_snapshot_path)
                                                         base_ok = True
                                                         break
                                                 except OSError:
@@ -1219,7 +1243,7 @@ class SyncEngine:
                                                 if icand.is_file() and idx_conflict_re.match(icand.name):
                                                     try:
                                                         if self._sha256_file(icand).lower() == cm_idx_hash:
-                                                            self._copy_file_preserving_cloud_id(icand, self.file_index_path)
+                                                            self._copy_file_atomically(icand, self.file_index_path)
                                                             idx_ok = True
                                                             break
                                                     except OSError:
@@ -1242,7 +1266,7 @@ class SyncEngine:
                                         cand_src = self.latest_snapshot_path
                                 if cand_src is not None:
                                     if promoted_zip:
-                                        self._copy_file_preserving_cloud_id(cand_src, self.latest_snapshot_path)
+                                        self._copy_file_atomically(cand_src, self.latest_snapshot_path)
                                         if cm_mode == "delta":
                                             cm["mode"] = "full"
                                             cm["baseSeq"] = cm_seq
@@ -1251,7 +1275,7 @@ class SyncEngine:
                                             cm["deltaFile"] = ""
                                             cm["deltas"] = []
                                             cm["fileIndexSha256"] = ""
-                                    self._write_json_atomic(self.sync_manifest_path, cm, in_place_if_exists=True)
+                                    self._write_json_atomic(self.sync_manifest_path, cm)
                                     manifest = cm
                                 elif transfer_active or (now - item.stat().st_mtime) < 120:
                                     should_unlink = False
@@ -1266,7 +1290,7 @@ class SyncEngine:
                                 and self._sha256_file(self.file_index_path).lower() == exp_idx_hash
                             )
                             if not main_ok and self._sha256_file(item).lower() == exp_idx_hash:
-                                self._copy_file_preserving_cloud_id(item, self.file_index_path)
+                                self._copy_file_atomically(item, self.file_index_path)
                         elif transfer_active or (now - item.stat().st_mtime) < 120:
                             should_unlink = False
                     except Exception:
@@ -1290,7 +1314,7 @@ class SyncEngine:
                                     and self._sha256_file(self.latest_snapshot_path).lower() == exp_hash
                                 )
                                 if not main_ok and self._sha256_file(item).lower() == exp_hash:
-                                    self._copy_file_preserving_cloud_id(item, self.latest_snapshot_path)
+                                    self._copy_file_atomically(item, self.latest_snapshot_path)
                             elif transfer_active or (now - item.stat().st_mtime) < 120:
                                 should_unlink = False
                         elif transfer_active or (now - item.stat().st_mtime) < 120:
@@ -1400,8 +1424,13 @@ class SyncEngine:
         in_place_if_exists: bool = False,
         fsync: bool = True,
     ) -> None:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
         content_bytes = json.dumps(data, indent=2).encode("utf-8")
+        self._write_bytes_atomic(target_path, content_bytes, in_place_if_exists, fsync)
+
+    def _write_bytes_atomic(
+        self, target_path: Path, content_bytes: bytes, in_place_if_exists: bool = False, fsync: bool = True,
+    ) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
         self._evict_archive_hash_cache(target_path)
         last_err: Optional[Exception] = None
 
@@ -1469,6 +1498,8 @@ class SyncEngine:
                     os.chmod(target_path, stat.S_IWRITE | stat.S_IREAD)
             except OSError:
                 pass
+            if target_path.name in ("file-index.json", "sync-manifest.json", ".hosting-session.json", "pending.json"):
+                raise last_err or OSError(f"Could not publish {target_path}")
             try:
                 shutil.copyfile(tmp_path, target_path)
                 self._evict_archive_hash_cache(target_path)
@@ -2932,10 +2963,29 @@ class SyncEngine:
                     target.unlink(missing_ok=True)
                 return
             except OSError:
-                if attempt == 3 and target.is_dir():
-                    shutil.rmtree(target, ignore_errors=True)
-                else:
-                    time.sleep(0.1 * (attempt + 1))
+                if attempt == 3:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
+
+    def _rollback_pull(self, directory: Path, moved: List[Tuple[Path, Path]], placed: List[Path]) -> None:
+        self._file_hash_cache.clear()
+        failed = False
+        for path in reversed(placed):
+            try:
+                self._remove_path_with_retry(path)
+            except OSError:
+                failed = True
+        for saved, original in reversed(moved):
+            try:
+                if original.exists():
+                    self._remove_path_with_retry(original)
+                original.parent.mkdir(parents=True, exist_ok=True)
+                saved.rename(original)
+            except OSError:
+                failed = True
+        if failed:
+            raise RuntimeError(f"World rollback incomplete. Recover remaining files from {directory}")
+        shutil.rmtree(directory, ignore_errors=True)
 
     def _extract_zip_to_runtime_safely(self, zip_source: Path, operation: str = "pull") -> Dict[str, Any]:
         """
@@ -2966,8 +3016,8 @@ class SyncEngine:
             file_count = 0
             with zipfile.ZipFile(zip_source, "r") as zf:
                 infos = zf.infolist()
-                if not infos:
-                    raise ValueError(f"Archive '{zip_source.name}' is empty.")
+                if not any(not m.is_dir() and not self._is_static_runtime_relpath(m.filename) for m in infos):
+                    raise ValueError(f"Archive '{zip_source.name}' has no restorable files.")
                 total_files = sum(1 for m in infos if not m.is_dir())
                 total_bytes = sum(max(0, m.file_size) for m in infos if not m.is_dir())
                 done_files = 0
@@ -3032,11 +3082,10 @@ class SyncEngine:
                     pass
 
             # Move existing dynamic files into rollback staging before placing new files so mid-pull OSError never wipes world
-            rollback_dir = self.base_data_dir / f".pull_rollback_{os.getpid()}_{threading.get_ident()}"
-            if rollback_dir.exists():
-                shutil.rmtree(rollback_dir, ignore_errors=True)
-            rollback_dir.mkdir(parents=True, exist_ok=True)
+            rollback_dir = self.base_data_dir / f".pull_rollback_{secrets.token_hex(8)}"
+            rollback_dir.mkdir()
             moved_to_rollback: List[Tuple[Path, Path]] = []
+            placed_targets: List[Path] = []
             try:
                 for item in list(self.runtime_dir.iterdir()):
                     if _is_preserved_top(item.name):
@@ -3065,26 +3114,11 @@ class SyncEngine:
                     shutil.move(str(item), str(rb_dst))
                     moved_to_rollback.append((rb_dst, item))
 
-                placed_targets: List[Path] = []
-                # Move verified staged items into runtime_dir without ever nesting dirs on locked paths
                 def _place_entry(src: Path, dst: Path) -> None:
                     if dst.exists():
                         self._remove_path_with_retry(dst)
-                    if not dst.exists():
-                        shutil.move(str(src), str(dst))
-                        placed_targets.append(dst)
-                    elif src.is_dir():
-                        for existing_sub in list(dst.iterdir()):
-                            if dst.name == "plugins" and existing_sub.name == ".paper-remapped":
-                                continue
-                            if dst.name == "spark" and dst.parent.name == "plugins" and existing_sub.name in ("profiles", "dumps"):
-                                continue
-                            self._remove_path_with_retry(existing_sub)
-                        shutil.copytree(str(src), str(dst), dirs_exist_ok=True, copy_function=shutil.copyfile)
-                        placed_targets.append(dst)
-                    else:
-                        shutil.copyfile(str(src), str(dst))
-                        placed_targets.append(dst)
+                    src.rename(dst)
+                    placed_targets.append(dst)
 
                 for staged_item in list(staging_dir.iterdir()):
                     if _is_preserved_top(staged_item.name):
@@ -3107,29 +3141,11 @@ class SyncEngine:
                         continue
                     _place_entry(staged_item, dest_item)
             except Exception:
-                self._file_hash_cache.clear()
-                for pt in placed_targets:
-                    try:
-                        if pt.exists():
-                            self._remove_path_with_retry(pt)
-                    except OSError:
-                        pass
-                # Roll back previous runtime entries if placing new files failed partway
-                for rb_src, orig_dst in moved_to_rollback:
-                    try:
-                        if orig_dst.exists():
-                            self._remove_path_with_retry(orig_dst)
-                        if rb_src.exists():
-                            orig_dst.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.move(str(rb_src), str(orig_dst))
-                    except OSError:
-                        pass
+                self._rollback_pull(rollback_dir, moved_to_rollback, placed_targets)
                 raise
-            finally:
-                if rollback_dir.exists():
-                    shutil.rmtree(rollback_dir, ignore_errors=True)
-
-            self._file_hash_cache.clear()
+            else:
+                shutil.rmtree(rollback_dir, ignore_errors=True)
+                self._file_hash_cache.clear()
             self._ensure_default_runtime_files()
             return {"fileCount": file_count}
         finally:
@@ -3161,6 +3177,8 @@ class SyncEngine:
 
         snap_exists = self.latest_snapshot_path.exists()
         if not manifest:
+            if self.sync_manifest_path.exists() or self.file_index_path.exists() or any(self.deltas_dir.glob("delta-*.zip")):
+                return None, "Snapshot manifest missing or unreadable. Wait for cloud sync before hosting."
             if snap_exists:
                 try:
                     if self.latest_snapshot_path.stat().st_size == 0:
@@ -3196,11 +3214,13 @@ class SyncEngine:
             idx_hash = str(manifest.get("fileIndexSha256") or "").strip().lower()
 
             base_ok = snap_exists and _matches_hash_size(self.latest_snapshot_path, base_hash, base_size)
-            idx_ok = (not idx_hash) or _matches_hash_size(self.file_index_path, idx_hash, -1)
-            deltas_ok = True
-            for d_entry in (manifest.get("deltas") or []):
-                if not isinstance(d_entry, dict):
-                    continue
+            idx_ok = bool(idx_hash) and _matches_hash_size(self.file_index_path, idx_hash, -1)
+            chain = manifest.get("deltas") or []
+            deltas_ok = bool(chain and isinstance(chain[-1], dict) and chain[-1].get("sha256") == manifest_hash)
+            for d_entry in chain:
+                if not isinstance(d_entry, dict) or not d_entry.get("sha256"):
+                    deltas_ok = False
+                    break
                 d_rel = str(d_entry.get("file") or "")
                 d_path = self.snapshots_dir / d_rel if d_rel else None
                 d_hash = str(d_entry.get("sha256") or "").strip().lower()
@@ -3212,10 +3232,6 @@ class SyncEngine:
             if base_ok and idx_ok and deltas_ok:
                 return self.latest_snapshot_path, ""
 
-            exp_hash = str(manifest.get("sha256") or "").strip().lower()
-            exp_size = int(manifest.get("sizeBytes", -1) or -1)
-            if snap_exists and exp_hash and _matches_hash_size(self.latest_snapshot_path, exp_hash, exp_size):
-                return self.latest_snapshot_path, ""
 
             if backup_name and backup_name not in (".", ".."):
                 bk_path = self.backups_dir / backup_name
@@ -3266,11 +3282,14 @@ class SyncEngine:
         items: List[Tuple[Path, Path]] = []
         file_index: Dict[str, Dict[str, Any]] = {}
         total_bytes = 0
-        for root, dirs, files in os.walk(self.runtime_dir):
+        # An unreadable subtree is not a deletion.
+        def scan_failed(error: OSError) -> None:
+            raise error
+
+        for root, dirs, files in os.walk(self.runtime_dir, onerror=scan_failed):
+            if Path(root) == self.runtime_dir:
+                dirs[:] = [d for d in dirs if d not in self.EXCLUDED_TOP_DIRS]
             rel_root = Path(root).relative_to(self.runtime_dir)
-            if rel_root.parts and rel_root.parts[0] in self.EXCLUDED_TOP_DIRS:
-                dirs[:] = []
-                continue
             if ".paper-remapped" in dirs:
                 dirs.remove(".paper-remapped")
             if "tmp-client" in dirs:
@@ -3286,29 +3305,40 @@ class SyncEngine:
                 if self._is_static_runtime_relpath(rel_posix):
                     continue
                 items.append((abs_file, rel_file))
-                try:
-                    hex_hash, sz = self._fast_file_sha256(abs_file, rel_posix, now=t_now)
-                    file_index[rel_posix] = {"sha256": hex_hash, "size": sz}
-                    total_bytes += sz
-                except OSError:
-                    continue
+                hex_hash, sz = self._fast_file_sha256(abs_file, rel_posix, now=t_now)
+                file_index[rel_posix] = {"sha256": hex_hash, "size": sz}
+                total_bytes += sz
         for stale_key in [k for k in self._file_hash_cache.keys() if k not in file_index]:
             self._file_hash_cache.pop(stale_key, None)
         return items, file_index, total_bytes
 
-    def _prune_old_deltas(self, keep_files: Optional[set] = None) -> None:
-        keep = keep_files or set()
-        if not self.deltas_dir.exists():
-            return
-        try:
-            for item in list(self.deltas_dir.iterdir()):
-                if item.is_file() and item.name not in keep:
-                    try:
-                        item.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-        except OSError:
-            pass
+    def _prune_old_deltas(self, previous: Optional[Dict[str, Any]]) -> None:
+        # Only retire the chain we actually compacted, after committing its replacement.
+        for entry in (previous or {}).get("deltas") or []:
+            if not isinstance(entry, dict):
+                continue
+            name = Path(str(entry.get("file") or "")).name
+            if re.fullmatch(r"delta-\d+-[0-9a-f]{8}\.zip", name):
+                try:
+                    (self.deltas_dir / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _read_verified_index(self, manifest: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """Parse exactly the bytes that were verified, even if Drive swaps the file."""
+        expected = str(manifest.get("fileIndexSha256") or "").lower()
+        if not expected:
+            raise ValueError("Snapshot has no file index checksum.")
+        raw = self.file_index_path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError("Snapshot file index checksum mismatch.")
+        index = json.loads(raw)
+        files = index.get("files") if isinstance(index, dict) else None
+        if not isinstance(files, dict) or not files:
+            raise ValueError("Snapshot file index is empty or malformed.")
+        if index.get("snapshotSeq") != manifest.get("snapshotSeq") or len(files) != manifest.get("fileCount"):
+            raise ValueError("Snapshot file index sequence or file count differs from the manifest.")
+        return files
 
     def _apply_incremental_pull(
         self,
@@ -3323,35 +3353,13 @@ class SyncEngine:
         if not manifest or source_zip != self.latest_snapshot_path:
             return None
         is_delta_mode = str(manifest.get("mode") or "").lower() == "delta"
-        if is_delta_mode:
-            exp_hash = str(manifest.get("sha256") or "").strip().lower()
-            base_hash = str(manifest.get("baseSha256") or "").strip().lower()
-            if exp_hash and exp_hash != base_hash:
-                try:
-                    if self._cached_archive_sha256(self.latest_snapshot_path).lower() == exp_hash:
-                        return None
-                except OSError:
-                    pass
-        idx_hash = str(manifest.get("fileIndexSha256") or "").strip().lower()
-        if not idx_hash or not self.file_index_path.exists():
-            if is_delta_mode:
-                raise ValueError("Delta snapshot index 'file-index.json' is missing; cannot safely apply delta pull.")
-            return None
         try:
-            if self._cached_archive_sha256(self.file_index_path).lower() != idx_hash:
-                if is_delta_mode:
-                    raise ValueError("Delta snapshot index 'file-index.json' hash does not match sync manifest.")
-                return None
-        except OSError:
+            target_files = self._read_verified_index(manifest)
+        except (OSError, ValueError) as exc:
             if is_delta_mode:
-                raise ValueError("Delta snapshot index 'file-index.json' is unreadable; cannot apply delta pull.")
+                raise ValueError(f"Cannot safely apply delta snapshot without a valid file-index.json: {exc}") from exc
+            # A verified full archive is self-contained, including for legacy hosts.
             return None
-        idx_data = self._read_json_safe(self.file_index_path)
-        if not isinstance(idx_data, dict) or not isinstance(idx_data.get("files"), dict):
-            if is_delta_mode:
-                raise ValueError("Delta snapshot index 'file-index.json' is malformed.")
-            return None
-        target_files: Dict[str, Dict[str, Any]] = idx_data["files"]
 
         now = time.time()
         local_entries, local_index, _ = self._build_runtime_file_index(now=now)
@@ -3359,9 +3367,9 @@ class SyncEngine:
 
         needed: Dict[str, str] = {}
         for rel_posix, meta in target_files.items():
-            if not isinstance(meta, dict):
-                continue
-            exp_hash = str(meta.get("sha256") or "").lower()
+            if not isinstance(meta, dict) or not meta.get("sha256"):
+                raise ValueError(f"Invalid snapshot metadata for {rel_posix}")
+            exp_hash = str(meta["sha256"]).lower()
             exp_size = int(meta.get("size", -1))
             cur = local_index.get(rel_posix)
             if cur and cur.get("size") == exp_size and cur.get("sha256") == exp_hash:
@@ -3409,7 +3417,7 @@ class SyncEngine:
         )
 
         staging_dir = self.base_data_dir / f".pull_inc_staging_{os.getpid()}_{threading.get_ident()}"
-        rollback_dir = self.base_data_dir / f".pull_inc_rollback_{os.getpid()}_{threading.get_ident()}"
+        rollback_dir = self.base_data_dir / f".pull_inc_rollback_{secrets.token_hex(8)}"
         try:
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
@@ -3450,7 +3458,12 @@ class SyncEngine:
                         dst_staged = staging_dir / rel_posix
                         dst_staged.parent.mkdir(parents=True, exist_ok=True)
                         with zf.open(member, "r") as src_f, open(dst_staged, "wb") as out_f:
-                            shutil.copyfileobj(src_f, out_f, length=1024 * 1024)
+                            digest = hashlib.sha256()
+                            while chunk := src_f.read(1024 * 1024):
+                                digest.update(chunk)
+                                out_f.write(chunk)
+                        if digest.hexdigest() != needed[rel_posix] or member.file_size != target_files[rel_posix]["size"]:
+                            raise ValueError(f"Snapshot content differs from index for {rel_posix}")
                         remaining.remove(rel_posix)
                         done_needed_files += 1
                         done_needed_bytes += int((target_files.get(rel_posix) or {}).get("size", 0) or member.file_size or 0)
@@ -3489,9 +3502,9 @@ class SyncEngine:
                 force_emit=True,
             )
 
-            if rollback_dir.exists():
-                shutil.rmtree(rollback_dir, ignore_errors=True)
-            rollback_dir.mkdir(parents=True, exist_ok=True)
+            if self._read_sync_manifest() != manifest:
+                raise RuntimeError("Shared snapshot changed during pull. Retry after Drive finishes syncing.")
+            rollback_dir.mkdir()
             moved_to_rollback: List[Tuple[Path, Path]] = []
             placed_paths: List[Path] = []
             affected_rels = list(needed.keys()) + extra_rels
@@ -3513,7 +3526,8 @@ class SyncEngine:
                         self._remove_path_with_retry(dst_rt)
                     shutil.move(str(staged_src), str(dst_rt))
                     placed_paths.append(dst_rt)
-                    self._fast_file_sha256(dst_rt, rel_posix, now=now)
+                    st = dst_rt.stat()
+                    self._file_hash_cache[rel_posix] = (st.st_size, st.st_mtime_ns, needed[rel_posix])
 
                 # Clean up empty directories left behind by deleted files
                 for rel_posix in extra_rels:
@@ -3527,27 +3541,10 @@ class SyncEngine:
                         except OSError:
                             break
             except Exception:
-                self._file_hash_cache.clear()
-                for pp in placed_paths:
-                    try:
-                        if pp.exists():
-                            self._remove_path_with_retry(pp)
-                    except OSError:
-                        pass
-                for rb_src, orig_dst in moved_to_rollback:
-                    try:
-                        if orig_dst.exists():
-                            self._remove_path_with_retry(orig_dst)
-                        if rb_src.exists():
-                            orig_dst.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.move(str(rb_src), str(orig_dst))
-                    except OSError:
-                        pass
+                self._rollback_pull(rollback_dir, moved_to_rollback, placed_paths)
                 raise
-            finally:
-                if rollback_dir.exists():
-                    shutil.rmtree(rollback_dir, ignore_errors=True)
-
+            else:
+                shutil.rmtree(rollback_dir, ignore_errors=True)
             self._ensure_default_runtime_files()
             return {
                 "fileCount": len(target_files),
@@ -3565,6 +3562,12 @@ class SyncEngine:
         Preserves static JVM/Paper libraries (`server*.jar`, `libraries/`, `versions/`, `bundler/`, `cache/`, `plugins/.paper-remapped`).
         """
         with self._sync_mutex:
+            lock = self.get_lock()
+            if self.session_path.exists() or (lock.status == "sync_failed" and self.is_locked_by_current_machine(lock)):
+                reason = "Unfinished local hosting session. Recover the local world before pulling a snapshot."
+                if strict:
+                    raise RuntimeError(reason)
+                return {"synced": False, "reason": reason}
             t_start = time.time()
             self._set_sync_progress(
                 True,
@@ -3593,7 +3596,12 @@ class SyncEngine:
                         raise RuntimeError(mismatch_reason)
                     return {"synced": False, "reason": mismatch_reason}
 
-                if source_zip is None or not source_zip.exists():
+                if source_zip is not None and not source_zip.exists():
+                    reason = "Verified snapshot disappeared during sync. Wait for Drive and retry."
+                    if strict:
+                        raise RuntimeError(reason)
+                    return {"synced": False, "reason": reason}
+                if source_zip is None:
                     self._ensure_default_runtime_files()
                     return {"synced": False, "reason": "No existing shared snapshot found; initialized fresh runtime."}
 
@@ -3659,10 +3667,7 @@ class SyncEngine:
         if require_lock_epoch in self._load_released_epochs():
             raise HostLockConflictError("Host lock epoch was already released; aborting snapshot push.")
         current = self.get_lock()
-        if current.is_locked and (
-            current.machine_id != self.local_config.machine_id
-            or (current.lock_epoch and current.lock_epoch != require_lock_epoch)
-        ):
+        if not self.is_locked_by_current_machine(current) or current.lock_epoch != require_lock_epoch:
             raise HostLockConflictError("Host lock was transferred to another machine; aborting snapshot push.")
 
     def push_world_from_runtime(
@@ -3671,7 +3676,7 @@ class SyncEngine:
         backup_label: str = "auto",
         host_username: str = "",
         require_lock_epoch: str = "",
-        strict_files: bool = True,
+        strict_files: bool = True,  # Retained for older callers. Incomplete archives are always rejected.
         stage_copy_before_zip: bool = False,
         force_full: bool = False,
         backup_scope: str = "cloud",
@@ -3715,6 +3720,11 @@ class SyncEngine:
             tmp_delta = self.base_data_dir / f".push_delta.{os.getpid()}.{threading.get_ident()}.zip"
             stage_root = self.base_data_dir / f".push_files_{os.getpid()}_{threading.get_ident()}"
 
+            def _check_publication() -> None:
+                self._verify_required_lock_epoch(require_lock_epoch)
+                if self._read_sync_manifest() != prev_manifest:
+                    raise HostLockConflictError("Shared snapshot changed during packaging. Local progress retained.")
+
             def _stage_entries(entries: List[Tuple[Path, Path]]) -> List[Tuple[Path, Path]]:
                 if not stage_copy_before_zip:
                     _notify_staging_done()
@@ -3748,9 +3758,7 @@ class SyncEngine:
                             last_err = e
                             time.sleep(0.08 * (attempt + 1))
                     if last_err is not None:
-                        if strict_files:
-                            raise RuntimeError(f"Cannot stage '{rel_file}' for snapshot: {last_err}")
-                        continue
+                        raise RuntimeError(f"Cannot stage '{rel_file}' for snapshot: {last_err}")
                     staged.append((dst_file, rel_file))
                     if total_stage > 0 and (idx_s == total_stage or idx_s % 5 == 0):
                         self._set_sync_progress(
@@ -3775,12 +3783,7 @@ class SyncEngine:
             ) -> int:
                 count = 0
                 total_src = len(sources)
-                total_src_bytes = 0
-                for sf, _ in sources:
-                    try:
-                        total_src_bytes += sf.stat().st_size
-                    except OSError:
-                        pass
+                total_src_bytes = sum(current_index[rel.as_posix()]["size"] for _, rel in sources)
                 done_src_bytes = 0
                 lbl = pack_label or op_title
                 self._set_sync_progress(
@@ -3799,24 +3802,11 @@ class SyncEngine:
                 with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
                     for idx_p, (src_file, rel_file) in enumerate(sources, start=1):
                         arc_posix = rel_file.as_posix()
-                        f_sz = 0
-                        try:
-                            f_sz = src_file.stat().st_size
-                        except OSError:
-                            pass
-                        last_err: Optional[Exception] = None
-                        for attempt in range(4):
-                            try:
-                                self._zip_write_file(zf, src_file, arc_posix)
-                                count += 1
-                                last_err = None
-                                break
-                            except OSError as e:
-                                last_err = e
-                                time.sleep(0.08 * (attempt + 1))
-                        if last_err is not None and strict_files:
-                            raise RuntimeError(f"Cannot archive '{rel_file}' for snapshot: {last_err}")
-                        done_src_bytes += f_sz
+                        meta = current_index[arc_posix]
+                        # Never retry a partial write in the same ZIP (duplicate members).
+                        self._zip_write_file(zf, src_file, arc_posix, expected=meta, delta=out_zip == tmp_delta)
+                        count += 1
+                        done_src_bytes += meta["size"]
                         frac = (
                             done_src_bytes / total_src_bytes
                             if total_src_bytes > 0
@@ -3852,10 +3842,13 @@ class SyncEngine:
                 )
                 self._verify_required_lock_epoch(require_lock_epoch)
                 self._ensure_shared_dirs()
-                self.runtime_dir.mkdir(parents=True, exist_ok=True)
+                if not self.runtime_dir.is_dir():
+                    raise RuntimeError("Missing server runtime. Refusing to publish an empty snapshot.")
                 self.local_backups_dir.mkdir(parents=True, exist_ok=True)
                 eligible, current_index, total_raw_bytes = self._build_runtime_file_index(now=t_start)
                 file_count = len(eligible)
+                if not file_count and (self.latest_snapshot_path.exists() or self.sync_manifest_path.exists()):
+                    raise RuntimeError("Refusing to overwrite an existing snapshot with an empty runtime.")
                 self._set_sync_progress(
                     True,
                     operation=op_name,
@@ -3871,7 +3864,17 @@ class SyncEngine:
 
                 prev_manifest = self._read_sync_manifest()
                 prev_seq = int(prev_manifest.get("snapshotSeq", 0)) if prev_manifest else 0
-                exp_seq, _, _ = self.get_expected_snapshot_state()
+                exp_seq, exp_hash, _ = self.get_expected_snapshot_state()
+                if not prev_manifest and self.sync_manifest_path.exists():
+                    raise RuntimeError("Shared snapshot manifest is unreadable. Wait for Drive to finish syncing.")
+                if exp_seq > prev_seq or (exp_seq and exp_seq == prev_seq and exp_hash
+                                          and exp_hash != prev_manifest.get("sha256")):
+                    raise RuntimeError("Waiting for the previous host's snapshot before publishing changes.")
+                if require_lock_epoch and prev_manifest and self._last_synced_manifest_seq and (
+                    prev_seq != self._last_synced_manifest_seq
+                    or prev_manifest.get("sha256") != self._last_synced_snapshot_hash
+                ):
+                    raise HostLockConflictError("Shared snapshot changed since this host synced. Local progress retained.")
                 next_seq = max(prev_seq, self._last_synced_manifest_seq, exp_seq) + 1
 
                 base_seq = 0
@@ -3903,13 +3906,11 @@ class SyncEngine:
                         base_valid = False
 
                 prev_files: Dict[str, Any] = {}
-                if base_valid and prev_manifest and prev_manifest.get("fileIndexSha256") and self.file_index_path.exists():
+                if base_valid and prev_manifest:
                     try:
-                        if self._cached_archive_sha256(self.file_index_path).lower() == str(prev_manifest["fileIndexSha256"]).lower():
-                            raw_idx = self._read_json_safe(self.file_index_path)
-                            if isinstance(raw_idx, dict) and isinstance(raw_idx.get("files"), dict):
-                                prev_files = raw_idx["files"]
-                    except OSError:
+                        prev_files = self._read_verified_index(prev_manifest)
+                    except (OSError, ValueError):
+                        # A missing or untrusted index cannot be used to calculate a delta.
                         prev_files = {}
 
                 changed_entries: List[Tuple[Path, Path]] = []
@@ -3943,46 +3944,16 @@ class SyncEngine:
                         deltas_intact = False
                         break
 
-                # Fast no-op exit when nothing changed and no backup file was requested
-                if (
+                # A local backup alone must never trigger cloud compaction.
+                unchanged = (
                     not force_full
                     and base_valid
                     and bool(prev_files)
                     and deltas_intact
                     and len(changed_entries) == 0
                     and len(deleted_files) == 0
-                    and (not create_backup or scope == "none")
-                ):
-                    _notify_staging_done()
-                    self._verify_required_lock_epoch(require_lock_epoch)
-                    noop_stats = {
-                        "mode": "noop",
-                        "uploadedBytes": 0,
-                        "skippedBytes": total_raw_bytes,
-                        "changedFiles": 0,
-                        "deletedFiles": 0,
-                        "totalFiles": file_count,
-                        "deltaCount": len(prev_deltas),
-                        "elapsedSec": round(time.time() - t_start, 3),
-                    }
-                    self._last_sync_stats = noop_stats
-                    return {
-                        "pushed": True,
-                        "unchanged": True,
-                        "mode": "noop",
-                        "fileCount": file_count,
-                        "changedFiles": 0,
-                        "deletedFiles": 0,
-                        "sizeBytes": 0,
-                        "uploadedBytes": 0,
-                        "skippedBytes": total_raw_bytes,
-                        "sha256": str(prev_manifest.get("sha256", "") if prev_manifest else ""),
-                        "snapshotSeq": prev_seq,
-                        "backupFile": None,
-                        "lastSyncStats": noop_stats,
-                        "timestamp": time.time(),
-                    }
-
+                    and (not create_backup or scope != "cloud")
+                )
                 huge_rewrite = (
                     total_raw_bytes > 1_048_576
                     and len(eligible) > 0
@@ -4007,7 +3978,7 @@ class SyncEngine:
                 full_size = 0
                 staged_delta_sources: Optional[List[Tuple[Path, Path]]] = None
 
-                if want_backup or not can_delta:
+                if want_backup or (not unchanged and not can_delta):
                     sources = _stage_entries(eligible)
                     if can_delta:
                         changed_rel_set = {rel_f.as_posix() for _, rel_f in changed_entries}
@@ -4047,19 +4018,10 @@ class SyncEngine:
                             total_files=file_count,
                             force_emit=True,
                         )
-                        tmp_bk = target_bk_dir / f".{bk_fname}.tmp.{os.getpid()}.{threading.get_ident()}"
-                        try:
-                            shutil.copyfile(tmp_zip, tmp_bk)
-                            try:
-                                os.replace(tmp_bk, backup_target)
-                            except OSError:
-                                shutil.copyfile(tmp_bk, backup_target)
-                        finally:
-                            try:
-                                if tmp_bk.exists():
-                                    tmp_bk.unlink(missing_ok=True)
-                            except OSError:
-                                pass
+                        if unchanged:
+                            self._move_or_copy_to_cloud(tmp_zip, backup_target)
+                        else:
+                            self._copy_file_atomically(tmp_zip, backup_target)
                         if not backup_target.exists() or backup_target.stat().st_size != full_size:
                             raise RuntimeError(f"Failed to verify created {scope} backup '{bk_fname}'.")
                         if scope == "cloud":
@@ -4068,6 +4030,37 @@ class SyncEngine:
                             backup_size = full_size
                         else:
                             self._prune_old_backups(protect_name=bk_fname, scope="local")
+
+                if unchanged:
+                    _notify_staging_done()
+                    _check_publication()
+                    noop_stats = {
+                        "mode": "noop",
+                        "uploadedBytes": 0,
+                        "skippedBytes": total_raw_bytes,
+                        "changedFiles": 0,
+                        "deletedFiles": 0,
+                        "totalFiles": file_count,
+                        "deltaCount": len(prev_deltas),
+                        "elapsedSec": round(time.time() - t_start, 3),
+                    }
+                    self._last_sync_stats = noop_stats
+                    return {
+                        "pushed": True,
+                        "unchanged": True,
+                        "mode": "noop",
+                        "fileCount": file_count,
+                        "changedFiles": 0,
+                        "deletedFiles": 0,
+                        "sizeBytes": 0,
+                        "uploadedBytes": 0,
+                        "skippedBytes": total_raw_bytes,
+                        "sha256": str(prev_manifest.get("sha256", "") if prev_manifest else ""),
+                        "snapshotSeq": prev_seq,
+                        "backupFile": None,
+                        "lastSyncStats": noop_stats,
+                        "timestamp": time.time(),
+                    }
 
                 if can_delta:
                     delta_sources = staged_delta_sources if staged_delta_sources is not None else _stage_entries(changed_entries)
@@ -4099,15 +4092,14 @@ class SyncEngine:
                         total_bytes=delta_size,
                         force_emit=True,
                     )
-                    self._move_or_copy_to_cloud(tmp_delta, delta_target, is_immutable=True)
+                    _check_publication()
+                    self._move_or_copy_to_cloud(tmp_delta, delta_target)
 
                     idx_payload = {
                         "snapshotSeq": next_seq,
                         "baseSeq": base_seq,
                         "files": current_index,
                     }
-                    self._write_json_atomic(self.file_index_path, idx_payload, in_place_if_exists=True)
-                    idx_sha256 = self._cached_archive_sha256(self.file_index_path).lower()
 
                     deltas_list = prev_deltas + [{
                         "seq": next_seq,
@@ -4128,10 +4120,8 @@ class SyncEngine:
                         "deltaCount": len(deltas_list),
                         "elapsedSec": round(time.time() - t_start, 3),
                     }
-                    self._last_sync_stats = sync_stats
-
-                    manifest = self._write_sync_manifest(
-                        delta_target,
+                    manifest = self._publish_snapshot(
+                        prev_manifest, idx_payload, None, _check_publication,
                         sha256_hex=delta_sha256,
                         size_bytes=delta_size,
                         file_count=file_count,
@@ -4145,7 +4135,6 @@ class SyncEngine:
                             "baseSizeBytes": base_size,
                             "deltaFile": delta_rel,
                             "deltas": deltas_list,
-                            "fileIndexSha256": idx_sha256,
                             "backupSha256": backup_sha256,
                             "backupSizeBytes": backup_size,
                             "lastSyncStats": sync_stats,
@@ -4207,22 +4196,11 @@ class SyncEngine:
                     total_bytes=full_size,
                     force_emit=True,
                 )
-                self._move_or_copy_to_cloud(tmp_zip, self.latest_snapshot_path, is_immutable=False)
-                try:
-                    os.utime(self.latest_snapshot_path, None)
-                except OSError:
-                    pass
-
-                st = self.latest_snapshot_path.stat()
-                self._last_verified_base_sig = (st.st_mtime, st.st_size, full_sha256.lower())
                 idx_payload = {
                     "snapshotSeq": next_seq,
                     "baseSeq": next_seq,
                     "files": current_index,
                 }
-                self._write_json_atomic(self.file_index_path, idx_payload, in_place_if_exists=True)
-                idx_sha256 = self._cached_archive_sha256(self.file_index_path).lower()
-                self._prune_old_deltas(keep_files=set())
 
                 sync_stats = {
                     "mode": "full",
@@ -4234,10 +4212,8 @@ class SyncEngine:
                     "deltaCount": 0,
                     "elapsedSec": round(time.time() - t_start, 3),
                 }
-                self._last_sync_stats = sync_stats
-
-                manifest = self._write_sync_manifest(
-                    self.latest_snapshot_path,
+                manifest = self._publish_snapshot(
+                    prev_manifest, idx_payload, tmp_zip, _check_publication,
                     sha256_hex=full_sha256,
                     size_bytes=full_size,
                     file_count=file_count,
@@ -4251,12 +4227,14 @@ class SyncEngine:
                         "baseSizeBytes": full_size,
                         "deltaFile": "",
                         "deltas": [],
-                        "fileIndexSha256": idx_sha256,
                         "backupSha256": backup_sha256 or (full_sha256 if backup_name else ""),
                         "backupSizeBytes": backup_size or (full_size if backup_name else 0),
                         "lastSyncStats": sync_stats,
                     },
                 )
+                st = self.latest_snapshot_path.stat()
+                self._last_verified_base_sig = (st.st_mtime, st.st_size, full_sha256)
+                self._prune_old_deltas(prev_manifest)
                 if backup_name:
                     self._prune_old_backups(protect_name=backup_name, scope="cloud")
                 self._set_sync_progress(
@@ -4348,7 +4326,6 @@ class SyncEngine:
                 backup_label=host_username or "autosync",
                 host_username=host_username,
                 require_lock_epoch=eff_epoch,
-                strict_files=True,
                 stage_copy_before_zip=True,
                 backup_scope="cloud" if create_backup else "none",
                 on_staging_complete=on_staging_complete,
@@ -4357,17 +4334,38 @@ class SyncEngine:
         finally:
             self._sync_mutex.release()
 
+    def save_recovery_backup(self, label: str = "") -> Path:
+        """Save a stopped runtime independently of Drive, lock state and normal backup rotation."""
+        with self._sync_mutex:
+            self.local_backups_dir.mkdir(parents=True, exist_ok=True)
+            suffix = "".join(c for c in label if c.isalnum() or c in "-_")[:64]
+            name = f"recovery-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}{suffix}.zip"
+            target = self.local_backups_dir / name
+            tmp = target.with_suffix(".tmp")
+            try:
+                entries, _, _ = self._build_runtime_file_index()
+                if not entries:
+                    raise RuntimeError("No runtime files found")
+                with tmp.open("xb") as stream:
+                    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+                        for file, rel in entries:
+                            self._zip_write_file(archive, file, rel.as_posix())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, target)
+                return target
+            finally:
+                tmp.unlink(missing_ok=True)
+
     def list_backups(self) -> List[Dict[str, Any]]:
         self._ensure_shared_dirs(cleanup_conflicts=False)
         self.local_backups_dir.mkdir(parents=True, exist_ok=True)
         entries = []
-        seen_keys = set()
         for loc, bdir in (("local", self.local_backups_dir), ("cloud", self.backups_dir)):
             try:
                 for f in bdir.glob("*.zip"):
                     try:
                         st = f.stat()
-                        seen_keys.add((loc, f.name))
                         entries.append((st.st_mtime, {
                             "name": f.name,
                             "sizeBytes": st.st_size,
@@ -4439,6 +4437,12 @@ class SyncEngine:
                     raise FileNotFoundError(f"Backup '{safe_name}' not found.")
                 source, resolved_loc = resolved
 
+                prev_manifest = self._read_sync_manifest()
+
+                def check_restore() -> None:
+                    if self._is_lock_effectively_active(self.get_lock()) or self._read_sync_manifest() != prev_manifest:
+                        raise HostLockConflictError("Shared world changed during restore. Publication cancelled.")
+
                 # Stage-extract & validate every entry/CRC directly from backup BEFORE modifying latest-server.zip or runtime-server
                 try:
                     extract_info = self._extract_zip_to_runtime_safely(source, operation="restore")
@@ -4465,32 +4469,10 @@ class SyncEngine:
                     for abs_file, rel_file in eligible:
                         self._zip_write_file(zf, abs_file, rel_file.as_posix())
 
-                with self._lock_mutex:
-                    current_lock = self.get_lock()
-                    if self._is_lock_effectively_active(current_lock):
-                        raise HostLockConflictError(
-                            f"Cannot restore backup while '{current_lock.host_username}' is hosting on '{current_lock.machine_name}'."
-                        )
-
-                try:
-                    snap_sha256 = self._sha256_file(tmp_restore_zip).lower()
-                    snap_size = tmp_restore_zip.stat().st_size
-                    bk_sha256 = self._cached_archive_sha256(source).lower() if resolved_loc == "cloud" else ""
-                    bk_size = source.stat().st_size if resolved_loc == "cloud" else 0
-                    self._move_or_copy_to_cloud(tmp_restore_zip, self.latest_snapshot_path, is_immutable=False)
-                    try:
-                        os.utime(self.latest_snapshot_path, None)
-                    except OSError:
-                        pass
-                except OSError as e:
-                    raise RuntimeError(
-                        f"Could not update '{self.latest_snapshot_path.name}' because cloud sync locked the file ({e}). Try again in a moment."
-                    )
-
-                st = self.latest_snapshot_path.stat()
-                self._last_verified_base_sig = (st.st_mtime, st.st_size, snap_sha256)
-
-                prev_manifest = self._read_sync_manifest()
+                snap_sha256 = self._sha256_file(tmp_restore_zip).lower()
+                snap_size = tmp_restore_zip.stat().st_size
+                bk_sha256 = self._cached_archive_sha256(source).lower() if resolved_loc == "cloud" else ""
+                bk_size = source.stat().st_size if resolved_loc == "cloud" else 0
                 prev_seq = int(prev_manifest.get("snapshotSeq", 0)) if prev_manifest else 0
                 exp_seq, _, _ = self.get_expected_snapshot_state()
                 next_seq = max(prev_seq, self._last_synced_manifest_seq, exp_seq) + 1
@@ -4500,9 +4482,6 @@ class SyncEngine:
                     "baseSeq": next_seq,
                     "files": restored_index,
                 }
-                self._write_json_atomic(self.file_index_path, idx_payload, in_place_if_exists=True)
-                idx_sha256 = self._cached_archive_sha256(self.file_index_path).lower()
-                self._prune_old_deltas(keep_files=set())
 
                 sync_stats = {
                     "mode": "full",
@@ -4514,10 +4493,8 @@ class SyncEngine:
                     "deltaCount": 0,
                     "elapsedSec": 0.0,
                 }
-                self._last_sync_stats = sync_stats
-
-                manifest = self._write_sync_manifest(
-                    self.latest_snapshot_path,
+                manifest = self._publish_snapshot(
+                    prev_manifest, idx_payload, tmp_restore_zip, check_restore,
                     sha256_hex=snap_sha256,
                     size_bytes=snap_size,
                     file_count=len(eligible),
@@ -4531,12 +4508,14 @@ class SyncEngine:
                         "baseSizeBytes": snap_size,
                         "deltaFile": "",
                         "deltas": [],
-                        "fileIndexSha256": idx_sha256,
                         "backupSha256": bk_sha256 if resolved_loc == "cloud" else "",
                         "backupSizeBytes": bk_size if resolved_loc == "cloud" else 0,
                         "lastSyncStats": sync_stats,
                     },
                 )
+                st = self.latest_snapshot_path.stat()
+                self._last_verified_base_sig = (st.st_mtime, st.st_size, snap_sha256)
+                self._prune_old_deltas(prev_manifest)
                 self._last_synced_snapshot_mtime = st.st_mtime
                 self._last_synced_snapshot_sig = (st.st_mtime, st.st_size, str(self.latest_snapshot_path))
                 self._save_sync_state(
@@ -4643,7 +4622,7 @@ class SyncEngine:
                     manifest["backupFile"] = ""
                     manifest.pop("backupSha256", None)
                     manifest.pop("backupSizeBytes", None)
-                    self._write_json_atomic(self.sync_manifest_path, manifest, in_place_if_exists=True)
+                    self._write_json_atomic(self.sync_manifest_path, manifest)
             else:
                 target.unlink()
             return True
@@ -4701,7 +4680,7 @@ class SyncEngine:
                     kept.append(p.name)
 
             if manifest_cleared and manifest:
-                self._write_json_atomic(self.sync_manifest_path, manifest, in_place_if_exists=True)
+                self._write_json_atomic(self.sync_manifest_path, manifest)
 
             return {
                 "deleted": deleted,
@@ -4920,6 +4899,8 @@ class SyncEngine:
             protected = {n for n in (protect_name, manifest_bk) if n}
         with_mtime: List[Tuple[float, Path]] = []
         for p in target_dir.glob("*.zip"):
+            if scope == "local" and p.name.startswith("recovery-"):
+                continue
             try:
                 with_mtime.append((p.stat().st_mtime, p))
             except OSError:

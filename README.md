@@ -6,7 +6,7 @@
 
 **Distributed Java Minecraft Server Host & Zero-Port-Forward Web Dashboard**
 
-*Let anyone in your friend group host the exact same shared Minecraft world on their PC—with a single permanent join address, automatic cloud world sync, atomic host locking, and zero router port forwarding.*
+*Let anyone in your friend group host the exact same shared Minecraft world on their PC—with a single permanent join address, automatic cloud world sync, host locking, and zero router port forwarding.*
 
 [![Download Latest Release](https://img.shields.io/badge/Download-MineRelay.exe_(Windows)-10b981?style=for-the-badge&logo=windows)](https://github.com/NtC0der/MineRelay/releases/latest/download/MineRelay.exe)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3b82f6?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
@@ -23,8 +23,8 @@ Playing on a self-hosted Minecraft server with friends usually hits a wall when 
 **MineRelay solves this** with a lightweight local web dashboard (`http://localhost:3080`) paired with any synced shared folder (Google Drive, OneDrive, Dropbox, LAN share, or Git):
 
 1. **Anyone with a Member Passkey can host the server when it's offline** — whichever friend wants to play clicks **▶ Host Server on My PC**.
-2. **No Split-Brain / Overwritten Worlds** — an atomic lock (`host-lock.json`) with live heartbeats prevents two people from hosting at the same time.
-3. **Zero Cloud-Sync World Corruption** — MineRelay pulls the snapshot (`snapshots/latest-server.zip`) into a fast local `./data/runtime-server` directory while playing, then zips and pushes changes back (with automatic backups) when stopped.
+2. **Host coordination** uses a shared lock and heartbeats to detect another active host. Disconnected PCs can see different lock states, so wait for Drive to finish syncing on both machines before switching hosts.
+3. **Local gameplay and incremental sync** keep Minecraft in `./data/runtime-server`. The current shared world can require the base ZIP, deltas, index and manifest together. Copy the entire `snapshots/` folder when moving it.
 4. **Zero Port Forwarding & Same Join IP Every Time** — built-in `playit.gg` tunnel management shares the tunnel configuration via the sync folder, so friends outside your local network always join the exact same address (`*.gl.joinmc.link`) no matter which member is hosting!
 
 ---
@@ -46,7 +46,7 @@ Playing on a self-hosted Minecraft server with friends usually hits a wall when 
   - **Member Host Accounts (`MC-HOST-XXXX-XXXX-XXXX`)**: Dedicated personal passkeys for friends allowing them to **Start, Stop, Restart, and Host** the server, copy the Join IP, and monitor live player counts—without exposing Admin controls or server files.
 - **Distributed Host Lock & Auto Cloud Sync**
   - Works seamlessly with **Google Drive, OneDrive, Dropbox, LAN folders, or Git**.
-  - **Customizable Periodic Drive Auto-Sync**: Configurable interval (minutes, or `0` to disable) flushes `save-off` → `save-all` → live snapshot upload → `save-on` safely while hosting so progress stays up to date in the cloud without stopping the server.
+  - **Periodic Drive auto-sync** runs at a configurable interval in minutes (0 disables it). MineRelay waits for Minecraft to confirm a save, stages the files locally and resumes saving before uploading. A missing confirmation cancels the snapshot.
   - Hardened split-brain lock fencing, Google Drive conflict-folder (`locks (N)/`, `cluster-config (N).json`, `host-telemetry (N).json`) reconciliation, active cloud-transfer detection, and Zip-Slip safe snapshot extraction.
   - Incremental snapshot state tracking (`.sync-state.json`) with SHA-256 verification avoids redundant extraction on restarts while immediately detecting updates from remote hosts.
 - **Zero-Port-Forward Networking (`playit.gg`)**
@@ -71,6 +71,14 @@ Playing on a self-hosted Minecraft server with friends usually hits a wall when 
 1. Send your friend **[`MineRelay.exe`](https://github.com/NtC0der/MineRelay/releases/latest/download/MineRelay.exe)** (or the [Releases](https://github.com/NtC0der/MineRelay/releases/latest) link), the shared cloud folder invite, and their personal `MC-HOST-...` passkey.
 2. When they open `MineRelay.exe`, they select that same synced shared folder and sign in with their `MC-HOST-...` passkey.
 3. Whenever the server is **Idle**, they can click **▶ Host Server on My PC** to automatically download the latest world snapshot and start hosting!
+
+### If hosting or sync is interrupted
+
+- A completed sync means MineRelay wrote files to the shared folder. Check the Drive client on **both PCs** before handing off. Only one person should start hosting at a time.
+- If Stop & Sync fails, keep the original PC and its data folder intact. Fix the storage problem and use **Retry Stop & Sync** on that PC. Force Unlock can let another PC start with older data.
+- After an interrupted JVM session, launch MineRelay on the original PC first. If it cannot safely publish, look for a local `recovery-*.zip` under `data/backups/`. These archives bypass automatic rotation. Remove them manually after verifying the recovered world.
+- Before restoring a backup, stop all hosts and save a separate copy of the current world. Restoring replaces the shared world. If a rollback error names a directory, preserve it along with `data/runtime-server/` before retrying.
+- Keep an independent backup on another device. A disk failure can destroy the runtime and all local backups together.
 
 ---
 

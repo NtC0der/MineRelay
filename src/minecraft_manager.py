@@ -23,7 +23,7 @@ try:
 except ImportError:
     psutil = None
 
-from src.models import UserAccount
+from src.models import ClusterConfig, UserAccount
 from src.sync_engine import SyncEngine, HostLockConflictError
 from src.tunnel_manager import TunnelManager
 from src.bootstrap_runtime import (
@@ -367,60 +367,15 @@ class MinecraftManager:
             self._emit("status_changed", self.get_status_summary())
 
             proc_ref = self._proc
-            paused_autosave = False
-            resume_lock = threading.Lock()
-            host_uname = self.active_host_user.username if self.active_host_user else "AutoSync"
-
-            def _resume_autosave_once() -> None:
-                nonlocal paused_autosave
-                with resume_lock:
-                    if paused_autosave and self._is_proc_alive(proc_ref) and getattr(proc_ref, "stdin", None):
-                        paused_autosave = False
-                        if not self._write_stdin(proc_ref, "save-on\n"):
-                            self._log("Warning: failed to send 'save-on' after auto-sync staging.", "WARN", "SyncEngine")
-
+            resume = None
             try:
-                if self._is_proc_alive(proc_ref) and getattr(proc_ref, "stdin", None):
-                    with self._stdin_lock:
-                        self._save_complete_event.clear()
-                        try:
-                            proc_ref.stdin.write("save-off\n")
-                            proc_ref.stdin.flush()
-                            paused_autosave = True
-                            proc_ref.stdin.write("save-all flush\n")
-                            proc_ref.stdin.flush()
-                        except (OSError, ValueError):
-                            pass
-                    if paused_autosave:
-                        saved_ok = self._save_complete_event.wait(timeout=12.0)
-                        if not saved_ok:
-                            self._log("Auto-sync save-all flush timed out after 12s; proceeding with staged snapshot.", "WARN", "SyncEngine")
-
-                import inspect
-                if hasattr(self.sync_engine, "push_live_snapshot"):
-                    push_fn = self.sync_engine.push_live_snapshot
-                    live_kwargs: Dict[str, Any] = {
-                        "lock_epoch": epoch,
-                        "create_backup": False,
-                        "host_username": host_uname,
-                    }
-                    try:
-                        if "on_staging_complete" in inspect.signature(push_fn).parameters:
-                            live_kwargs["on_staging_complete"] = _resume_autosave_once
-                    except Exception:
-                        pass
-                    res = push_fn(**live_kwargs)
-                else:
-                    res = self._push_world_compat(
-                        create_backup=False,
-                        backup_label="auto-sync",
-                        host_username=host_uname,
-                        require_lock_epoch=epoch,
-                        stage_copy_before_zip=True,
-                        backup_scope="none",
-                        on_staging_complete=_resume_autosave_once,
-                        operation_name="auto_sync",
-                    )
+                resume = self._pause_and_flush(proc_ref)
+                res = self.sync_engine.push_live_snapshot(
+                    lock_epoch=epoch,
+                    create_backup=False,
+                    host_username=self.active_host_user.username if self.active_host_user else "AutoSync",
+                    on_staging_complete=resume,
+                )
 
                 if res.get("pushed"):
                     self._last_auto_sync_at = time.time()
@@ -484,7 +439,8 @@ class MinecraftManager:
                 )
                 return {"pushed": False, "error": str(e)}
             finally:
-                _resume_autosave_once()
+                if resume:
+                    resume()
                 self._auto_sync_in_progress = False
                 self._publish_host_telemetry_throttled(force=True)
                 self._emit("status_changed", self.get_status_summary())
@@ -1010,42 +966,26 @@ class MinecraftManager:
                 pass
         return len(procs)
 
-    def _push_world_compat(
-        self,
-        create_backup: bool = True,
-        backup_label: str = "auto",
-        host_username: str = "",
-        require_lock_epoch: str = "",
-        stage_copy_before_zip: bool = False,
-        backup_scope: str = "cloud",
-        on_staging_complete: Optional[Any] = None,
-        operation_name: str = "push",
-    ) -> Dict[str, Any]:
-        """Calls SyncEngine.push_world_from_runtime with enhanced flags if supported."""
-        import inspect
-        fn = self.sync_engine.push_world_from_runtime
-        kwargs: Dict[str, Any] = {
-            "create_backup": create_backup,
-            "backup_label": backup_label,
-            "host_username": host_username,
-        }
+    def _finish_local_session(self) -> None:
         try:
-            params = inspect.signature(fn).parameters
-            if "require_lock_epoch" in params and require_lock_epoch:
-                kwargs["require_lock_epoch"] = require_lock_epoch
-            if "strict_files" in params:
-                kwargs["strict_files"] = True
-            if "stage_copy_before_zip" in params and stage_copy_before_zip:
-                kwargs["stage_copy_before_zip"] = True
-            if "backup_scope" in params:
-                kwargs["backup_scope"] = backup_scope
-            if "on_staging_complete" in params and on_staging_complete is not None:
-                kwargs["on_staging_complete"] = on_staging_complete
-            if "operation_name" in params and operation_name:
-                kwargs["operation_name"] = operation_name
-        except Exception:
-            pass
-        return fn(**kwargs)
+            self.sync_engine.session_path.unlink(missing_ok=True)
+        except OSError as exc:
+            self._log(f"Could not clear local hosting marker: {exc}", "WARN", "SyncEngine")
+
+    def _hosting_epoch(self) -> str:
+        epoch = self.sync_engine._active_lock_epoch
+        if not epoch:
+            raise HostLockConflictError("Host lock lost. Cannot publish world changes.")
+        return epoch
+
+    def _preserve_local_world(self, reason: str) -> None:
+        try:
+            path = self.sync_engine.save_recovery_backup()
+            self._finish_local_session()
+            self.last_error = f"{reason} Local recovery backup saved to {path}."
+        except Exception as exc:
+            self.last_error = f"{reason} Recovery backup failed ({exc}). Preserve {self.runtime_dir} before hosting."
+        self._log(self.last_error, "ERROR", "SyncEngine")
 
     def _recover_orphaned_session_on_boot(self) -> None:
         """
@@ -1064,7 +1004,16 @@ class MinecraftManager:
                 and lock.machine_id == self.sync_engine.local_config.machine_id
                 and lock.status in ("running", "stopping", "syncing_push", "restarting", "sync_failed")
             )
-            if orphans > 0 or was_running_session:
+            marker = self.sync_engine.session_path
+            if marker.exists():
+                session = self.sync_engine._read_json_safe(marker) or {}
+                if not was_running_session or session.get("epoch") != lock.lock_epoch:
+                    self._preserve_local_world("Interrupted session no longer owns the shared world.")
+                    return
+            if orphans > 0 and not was_running_session:
+                self._preserve_local_world("Orphaned server had no matching host lock. Shared snapshot left untouched.")
+                return
+            if was_running_session:
                 self._log(
                     (
                         f"Recovered {orphans} orphaned Minecraft server process(es); syncing world and unlocking."
@@ -1076,21 +1025,22 @@ class MinecraftManager:
                 )
                 push_res: Dict[str, Any] = {}
                 try:
-                    push_res = self._push_world_compat(
+                    self._check_recovery_snapshot(lock.lock_epoch)
+                    push_res = self.sync_engine.push_world_from_runtime(
                         create_backup=True,
                         backup_label="recovery",
                         host_username=lock.host_username or "recovery",
                         backup_scope="cloud" if (cfg and getattr(cfg, "cloud_backup_on_stop", False)) else "local",
                     )
                 except Exception as e:
-                    self.last_error = f"Recovery push failed: {e}"
-                    self._log(self.last_error, "ERROR", "SyncEngine")
+                    self._preserve_local_world(f"Recovery push failed: {e}")
                     if lock.is_locked and lock.machine_id == self.sync_engine.local_config.machine_id:
                         try:
                             self.sync_engine.update_lock_state(status="sync_failed")
                         except Exception:
                             pass
                     return
+                self._finish_local_session()
                 self.sync_engine.release_lock(
                     expected_snapshot_seq=int(push_res.get("snapshotSeq", 0) or 0),
                     expected_snapshot_hash=str(push_res.get("sha256", "") or ""),
@@ -1102,8 +1052,23 @@ class MinecraftManager:
                     "SyncEngine",
                 )
                 self.sync_engine.release_lock()
-        except Exception:
-            pass
+        except Exception as exc:
+            self.last_error = f"Interrupted session recovery failed: {exc}"
+            self._log(self.last_error, "ERROR", "SyncEngine")
+
+    def _check_recovery_snapshot(self, epoch: str) -> None:
+        engine = self.sync_engine
+        lock = engine.get_lock()
+        if not engine.is_locked_by_current_machine(lock) or lock.lock_epoch != epoch:
+            raise HostLockConflictError("Recovery lock changed.")
+        manifest = engine._read_sync_manifest()
+        if manifest and (
+            manifest.get("snapshotSeq") != engine._last_synced_manifest_seq
+            or manifest.get("sha256") != engine._last_synced_snapshot_hash
+        ):
+            raise HostLockConflictError("Cannot verify that the local world is based on the latest shared snapshot.")
+        if not manifest and (engine.latest_snapshot_path.exists() or engine._last_synced_manifest_seq):
+            raise HostLockConflictError("Shared manifest is missing. Wait for Drive to finish syncing.")
 
     # -------------------------------------------------------------------------
     # Start & Stop Distributed Hosting
@@ -1125,6 +1090,9 @@ class MinecraftManager:
             if not cfg:
                 raise RuntimeError("Cluster configuration is not initialized.")
 
+            current = self.sync_engine.get_lock()
+            if current.status == "sync_failed" and self.sync_engine.is_locked_by_current_machine(current):
+                raise RuntimeError("Retry the failed Stop & Sync before starting another session.")
             if hasattr(self.sync_engine, "preflight_cloud_ready"):
                 self.sync_engine.preflight_cloud_ready()
 
@@ -1444,6 +1412,8 @@ class MinecraftManager:
             "Launcher",
         )
         creationflags = subprocess.CREATE_NO_WINDOW if sys.platform.startswith("win") else 0
+        # Persist local evidence of a running JVM even if Drive loses the lock during a power cut.
+        self.sync_engine._write_json_atomic(self.sync_engine.session_path, {"epoch": self._hosting_epoch()})
         self._proc = subprocess.Popen(
             cmd,
             cwd=str(self.runtime_dir),
@@ -1750,6 +1720,34 @@ class MinecraftManager:
                 except Exception:
                     pass
 
+    def _pause_and_flush(self, proc: Optional[subprocess.Popen]) -> Optional[Callable[[], None]]:
+        """Return an idempotent resume callback only after Minecraft confirms the flush."""
+        if proc is None and self._sim_running:
+            return None
+        resumed = False
+
+        def resume() -> None:
+            nonlocal resumed
+            with self._stdin_lock:
+                if not resumed and self._is_proc_alive(proc):
+                    resumed = self._write_stdin(proc, "save-on\n")
+                    if not resumed:
+                        self._log("Could not resume Minecraft autosave. Check the console.", "ERROR", "SyncEngine")
+
+        try:
+            with self._stdin_lock:
+                if not self._write_stdin(proc, "save-off\n"):
+                    raise RuntimeError("Cannot pause Minecraft saves. Snapshot cancelled.")
+                self._save_complete_event.clear()
+                if not self._write_stdin(proc, "save-all flush\n"):
+                    raise RuntimeError("Cannot flush Minecraft saves. Snapshot cancelled.")
+            if not self._save_complete_event.wait(timeout=12.0):
+                raise RuntimeError("Minecraft did not confirm save-all flush within 12s. Snapshot cancelled.")
+            return resume
+        except Exception:
+            resume()
+            raise
+
     def flush_and_backup_live_world(self, label: str, host_username: str, scope: str = "cloud") -> Dict[str, Any]:
         """Safely flushes and pauses chunk writes before packaging a backup while running."""
         eff_scope = "local" if str(scope or "").strip().lower() == "local" else "cloud"
@@ -1758,51 +1756,32 @@ class MinecraftManager:
                 raise RuntimeError(f"Cannot create backup while server is '{self.local_status}'.")
             if self.local_status == "idle":
                 lock = self.sync_engine.get_lock()
+                if lock.status == "sync_failed" and self.sync_engine.is_locked_by_current_machine(lock):
+                    if eff_scope != "local":
+                        raise HostLockConflictError("Retry Stop & Sync before creating a cloud backup.")
+                    saved = self.sync_engine.save_recovery_backup(label)
+                    return {"pushed": False, "mode": "local", "uploadedBytes": 0, "localBackupFile": saved.name}
                 if lock.is_actively_locked() and not self.sync_engine.is_locked_by_current_machine(lock):
                     raise HostLockConflictError(
                         f"Cannot create snapshot while '{lock.host_username}' ({lock.machine_name}) holds the host lock."
                     )
             proc_ref = self._proc
-            paused_autosave = False
-            resume_lock = threading.Lock()
             is_live_running = self.local_status == "running"
-
-            def _resume_autosave_once() -> None:
-                nonlocal paused_autosave
-                with resume_lock:
-                    if paused_autosave and self._is_proc_alive(proc_ref) and getattr(proc_ref, "stdin", None):
-                        paused_autosave = False
-                        if not self._write_stdin(proc_ref, "save-on\n"):
-                            self._log("Warning: failed to send 'save-on' after auto-sync staging.", "WARN", "SyncEngine")
-
-            if is_live_running and self._is_proc_alive(proc_ref) and getattr(proc_ref, "stdin", None):
-                with self._stdin_lock:
-                    self._save_complete_event.clear()
-                    try:
-                        proc_ref.stdin.write("save-off\n")
-                        proc_ref.stdin.flush()
-                        paused_autosave = True
-                        proc_ref.stdin.write("save-all flush\n")
-                        proc_ref.stdin.flush()
-                    except (OSError, ValueError):
-                        pass
-                if paused_autosave:
-                    saved_ok = self._save_complete_event.wait(timeout=12.0)
-                    if not saved_ok:
-                        self._log("Live backup save-all flush timed out after 12s; proceeding with staged snapshot.", "WARN", "SyncEngine")
+            resume = self._pause_and_flush(proc_ref) if is_live_running else None
             try:
-                return self._push_world_compat(
+                return self.sync_engine.push_world_from_runtime(
                     create_backup=True,
                     backup_label=label,
                     host_username=host_username,
-                    require_lock_epoch=self.sync_engine._active_lock_epoch if is_live_running else "",
+                    require_lock_epoch=self._hosting_epoch() if is_live_running else "",
                     stage_copy_before_zip=is_live_running,
                     backup_scope=eff_scope,
-                    on_staging_complete=_resume_autosave_once if is_live_running else None,
+                    on_staging_complete=resume,
                     operation_name="backup",
                 )
             finally:
-                _resume_autosave_once()
+                if resume:
+                    resume()
 
     def handle_lock_lost(self, payload: Optional[Dict[str, Any]] = None) -> None:
         """
@@ -1842,6 +1821,8 @@ class MinecraftManager:
                         self._sim_running = False
                         self._sim_stop_event.set()
                     self.tunnel_manager.stop_tunnel()
+                    if self._reached_running:
+                        self._preserve_local_world(self.last_error)
                     self.local_status = "idle"
                     self.runtime_mode = "none"
                     self._reached_running = False
@@ -1887,14 +1868,19 @@ class MinecraftManager:
                 orphans_stopped = self._stop_any_runtime_java_processes(server_port=port)
                 push_res: Dict[str, Any] = {}
                 orphan_push_ok = True
-                if orphans_stopped > 0:
+                retry_sync = lock.status == "sync_failed" and self.sync_engine.is_locked_by_current_machine(lock)
+                if orphans_stopped and not self.sync_engine.is_locked_by_current_machine(lock):
+                    self._preserve_local_world("Orphaned server stopped without local lock ownership.")
+                    return self.get_status_summary()
+                if orphans_stopped > 0 or retry_sync:
                     self._log(
-                        f"Stopped {orphans_stopped} background Java server process(es) and syncing world...",
+                        "Retrying failed world sync..." if retry_sync else f"Stopped {orphans_stopped} background Java server process(es) and syncing world...",
                         "INFO",
                         "Launcher",
                     )
                     try:
-                        push_res = self._push_world_compat(
+                        self._check_recovery_snapshot(lock.lock_epoch)
+                        push_res = self.sync_engine.push_world_from_runtime(
                             create_backup=cfg.auto_backup_on_stop if cfg else True,
                             backup_label=effective_user.username if effective_user else "host",
                             host_username=effective_user.username if effective_user else "recovery",
@@ -1909,10 +1895,13 @@ class MinecraftManager:
                         except Exception:
                             pass
                 if lock.is_locked and orphan_push_ok:
+                    if push_res:
+                        self._finish_local_session()
+                        self.last_error = ""
                     self.sync_engine.release_lock(
                         effective_user,
-                        expected_snapshot_seq=int(push_res.get("snapshotSeq", 0) or 0) if orphans_stopped > 0 else 0,
-                        expected_snapshot_hash=str(push_res.get("sha256", "") or "") if orphans_stopped > 0 else "",
+                        expected_snapshot_seq=int(push_res.get("snapshotSeq", 0) or 0),
+                        expected_snapshot_hash=str(push_res.get("sha256", "") or ""),
                     )
                     self.tunnel_manager.stop_tunnel()
                     uname = effective_user.username if effective_user else "System"
@@ -1958,11 +1947,13 @@ class MinecraftManager:
         self._set_startup_progress("", "", 0)
         if reason:
             self.last_error = reason
+        if self.sync_engine.session_path.exists():
+            self._preserve_local_world(reason or "Startup interrupted.")
         self.tunnel_manager.stop_tunnel()
         try:
             self.sync_engine.release_lock(user)
-        except Exception:
-            self.sync_engine.force_unlock()
+        except Exception as exc:
+            self._log(f"Host lock release failed: {exc}", "ERROR", "SyncEngine")
         self.local_status = "idle"
         self.runtime_mode = "none"
         self._reached_running = False
@@ -1986,7 +1977,10 @@ class MinecraftManager:
         self.local_status = "syncing_push"
         with self._mutex:
             self.online_players = []
-        self.sync_engine.update_lock_state(status="syncing_push", online_players=[])
+        try:
+            self.sync_engine.update_lock_state(status="syncing_push", online_players=[])
+        except OSError as exc:
+            self._log(f"Could not update host lock before sync: {exc}", "WARN", "SyncEngine")
         self._emit("status_changed", self.get_status_summary())
         self._emit("players_updated", self.get_players_data())
 
@@ -2001,11 +1995,11 @@ class MinecraftManager:
         push_err: Optional[Exception] = None
         for attempt in range(2):
             try:
-                push_res = self._push_world_compat(
+                push_res = self.sync_engine.push_world_from_runtime(
                     create_backup=create_backup,
                     backup_label=user.username if user else "host",
                     host_username=user.username if user else "",
-                    require_lock_epoch=self.sync_engine._active_lock_epoch,
+                    require_lock_epoch=self._hosting_epoch(),
                     backup_scope=backup_scope,
                     operation_name="stop_sync",
                 )
@@ -2016,6 +2010,7 @@ class MinecraftManager:
                 time.sleep(0.5)
 
         if push_err is None:
+            self._finish_local_session()
             kb = round(float(push_res.get("uploadedBytes", push_res.get("sizeBytes", 0)) or 0) / 1024.0, 1)
             mode_tag = str(push_res.get("mode") or ("delta" if push_res.get("deltaApplied") else "full"))
             if mode_tag == "noop":
@@ -2043,13 +2038,16 @@ class MinecraftManager:
                     expected_snapshot_seq=int(push_res.get("snapshotSeq", 0) or 0),
                     expected_snapshot_hash=str(push_res.get("sha256", "") or ""),
                 )
-            except Exception:
-                self.sync_engine.force_unlock()
+            except Exception as exc:
+                self.last_error = f"World published but host lock release failed: {exc}"
+                self._log(self.last_error, "ERROR", "SyncEngine")
         else:
-            err_msg = f"CRITICAL: World snapshot push failed ({push_err}). Host lock preserved so unsaved progress is NOT overwritten!"
-            self.last_error = err_msg
-            self._log(err_msg, "ERROR", "SyncEngine")
-            self.sync_engine.update_lock_state(status="sync_failed")
+            err_msg = f"World sync failed ({push_err}). Check the host lock before retrying."
+            self._preserve_local_world(err_msg)
+            try:
+                self.sync_engine.update_lock_state(status="sync_failed")
+            except Exception as exc:
+                self._log(f"Could not record sync failure: {exc}", "ERROR", "SyncEngine")
             self._publish_host_telemetry_throttled(force=True)
 
         self.local_status = "idle"
@@ -2122,18 +2120,20 @@ class MinecraftManager:
             push_res: Dict[str, Any] = {}
             push_succeeded = False
             try:
-                push_res = self._push_world_compat(
+                push_res = self.sync_engine.push_world_from_runtime(
                     create_backup=cfg.auto_backup_on_stop if cfg else True,
                     backup_label=f"{effective_user.username}-restart",
                     host_username=effective_user.username,
-                    require_lock_epoch=self.sync_engine._active_lock_epoch,
+                    require_lock_epoch=self._hosting_epoch(),
                     backup_scope="cloud" if (cfg and getattr(cfg, "cloud_backup_on_stop", False)) else "local",
                 )
                 push_succeeded = True
-            except HostLockConflictError:
+            except HostLockConflictError as exc:
+                self._preserve_local_world(str(exc))
+                self.handle_lock_lost({"reason": str(exc)})
                 raise
             except Exception as e:
-                self._log(f"Warning saving restart backup: {e}", "WARN", "SyncEngine")
+                self._preserve_local_world(f"Restart snapshot failed: {e}")
 
             try:
                 self.local_status = "starting"
@@ -2209,8 +2209,8 @@ class MinecraftManager:
                             expected_snapshot_seq=int(push_res.get("snapshotSeq", 0) or 0),
                             expected_snapshot_hash=str(push_res.get("sha256", "") or ""),
                         )
-                    except Exception:
-                        self.sync_engine.force_unlock()
+                    except Exception as exc:
+                        self._log(f"Host lock release failed: {exc}", "ERROR", "SyncEngine")
                 else:
                     try:
                         self.sync_engine.update_lock_state(status="sync_failed")
@@ -2426,6 +2426,10 @@ class MinecraftManager:
             self._log("Skipped idle snapshot push because shared snapshot manifest is still syncing.", "WARN", "SyncEngine")
             return
         if manifest:
+            if (manifest.get("snapshotSeq") != self.sync_engine._last_synced_manifest_seq
+                    or manifest.get("sha256") != self.sync_engine._last_synced_snapshot_hash):
+                self._log("Skipped idle snapshot push because the shared world changed.", "WARN", "SyncEngine")
+                return
             _, mismatch = self.sync_engine._resolve_verified_snapshot_source(manifest)
             if mismatch:
                 self._log(f"Skipped idle snapshot push to protect newer cloud world: {mismatch}", "WARN", "SyncEngine")
@@ -2748,7 +2752,8 @@ class MinecraftManager:
                     self._write_stdin(self._proc, "".join(cmds))
                 self._publish_host_telemetry_throttled(force=True)
 
-            self._push_idle_config_safely()
+            if not _allow_during_transition:
+                self._push_idle_config_safely()
             return props
 
     # -------------------------------------------------------------------------
@@ -2851,7 +2856,7 @@ class MinecraftManager:
 
             was_running_locally = self.local_status in ("running", "starting")
             if self.local_status == "idle":
-                self.sync_engine.ensure_runtime_synced_when_idle()
+                self.sync_engine.ensure_runtime_synced_when_idle(strict=True)
 
             props = self.get_server_properties()
             level_name = self._sanitize_level_name(props.get("level-name", "world"))
@@ -2885,11 +2890,19 @@ class MinecraftManager:
                     self._sim_running = False
                     self._sim_stop_event.set()
 
-            # Create safety backup of existing world if requested and a world exists
+            # Include custom dimensions when deciding whether a safety backup is required.
+            world_names = {name + suffix for name in (level_name, "world") for suffix in ("", "_nether", "_the_end")}
+            preserved = self.sync_engine.EXCLUDED_TOP_DIRS | {"plugins", "tmp-client", "bin"}
+            worlds = [
+                item for item in self.runtime_dir.iterdir()
+                if item.is_dir() and item.name not in preserved and (
+                    item.name in world_names or (item / "level.dat").exists() or (item / "level-metadata.json").exists()
+                )
+            ]
             backup_file: Optional[str] = None
-            if backup_existing and (self.runtime_dir / level_name).exists():
+            if backup_existing and worlds:
                 try:
-                    bk_res = self._push_world_compat(
+                    bk_res = self.sync_engine.push_world_from_runtime(
                         create_backup=True,
                         backup_label="pre-world-reset",
                         host_username=(user.username if user else ""),
@@ -2897,36 +2910,13 @@ class MinecraftManager:
                         stage_copy_before_zip=False,
                     )
                     backup_file = bk_res.get("backupFile")
-                    if backup_file:
-                        self._log(
-                            f"Saved safety backup '{backup_file}' before world map reset.",
-                            "INFO",
-                            "SyncEngine",
-                        )
+                    if not backup_file:
+                        raise RuntimeError("Backup file was not created.")
+                    self._log(f"Saved safety backup '{backup_file}' before world map reset.", "INFO", "SyncEngine")
                 except Exception as e:
-                    self._log(f"Notice: Could not create pre-reset backup: {e}", "WARN", "SyncEngine")
-
-            # Remove all existing world dimension folders in runtime_dir (preserving system and plugin dirs)
-            removed_dirs: List[str] = []
-            preserved_dirs = {"plugins", "cache", "libraries", "versions", "logs", "crash-reports", "tmp-client", "bin"}
-            target_world_names = {
-                level_name,
-                f"{level_name}_nether",
-                f"{level_name}_the_end",
-                "world",
-                "world_nether",
-                "world_the_end",
-            }
-            if self.runtime_dir.exists():
-                for item in list(self.runtime_dir.iterdir()):
-                    if item.is_dir() and item.name not in preserved_dirs:
-                        if (
-                            item.name in target_world_names
-                            or (item / "level.dat").exists()
-                            or (item / "level-metadata.json").exists()
-                        ):
-                            shutil.rmtree(item, ignore_errors=True)
-                            removed_dirs.append(item.name)
+                    if was_running_locally:
+                        self._finalize_stop_and_sync(user or self.active_host_user)
+                    raise RuntimeError(f"World reset cancelled because the safety backup failed: {e}") from e
 
             # Update server.properties with new seed and world generation options
             prop_updates: Dict[str, Any] = {"level-seed": final_seed}
@@ -2941,19 +2931,45 @@ class MinecraftManager:
                 prop_updates["disable-end"] = bool(disable_end)
                 prop_updates["allow-end"] = not bool(disable_end)
 
-            updated_props = self.update_server_properties(prop_updates, _allow_during_transition=True)
-            self._get_cached_world_info(force_refresh=True)
-
-            # Push clean runtime snapshot (with old world removed and new seed written) to Shared Sync Folder
+            removed_dirs: List[str] = []
+            rollback = self.sync_engine.base_data_dir / f".reset-rollback-{secrets.token_hex(8)}"
+            saved_configs: List[Tuple[Path, Path]] = []
             try:
-                self._push_world_compat(
+                rollback.mkdir()
+                for name in ("server.properties", "bukkit.yml"):
+                    original = self.runtime_dir / name
+                    if original.exists():
+                        shutil.copyfile(original, rollback / name)
+                    saved_configs.append((rollback / name, original))
+                for world in worlds:
+                    world.rename(rollback / world.name)
+                    removed_dirs.append(world.name)
+                updated_props = self.update_server_properties(prop_updates, _allow_during_transition=True)
+                self.sync_engine.push_world_from_runtime(
                     create_backup=False,
                     backup_label=(user.username if user else "admin"),
                     host_username=(user.username if user else ""),
                     require_lock_epoch=(lock.lock_epoch if was_running_locally else ""),
                 )
-            except Exception as e:
-                self._log(f"Warning syncing new world configuration: {e}", "WARN", "SyncEngine")
+            except Exception as exc:
+                try:
+                    for name in removed_dirs:
+                        (rollback / name).rename(self.runtime_dir / name)
+                    for saved, original in saved_configs:
+                        if saved.exists():
+                            os.replace(saved, original)
+                        else:
+                            original.unlink(missing_ok=True)
+                except OSError as err:
+                    raise RuntimeError(f"Reset rollback incomplete. Recover files from {rollback}: {err}") from exc
+                self._world_info_cache = None
+                if was_running_locally:
+                    self._finalize_stop_and_sync(user or self.active_host_user)
+                raise RuntimeError(f"World reset cancelled: {exc}") from exc
+            finally:
+                if rollback.exists() and not any(rollback.iterdir()):
+                    rollback.rmdir()
+            shutil.rmtree(rollback, ignore_errors=True)
 
             mode_desc = f"random seed ({final_seed})" if clean_mode == "random" else f"seed '{final_seed}'"
             eff_type = updated_props.get("level-type", "minecraft:normal")

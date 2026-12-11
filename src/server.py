@@ -103,8 +103,14 @@ class AppContext:
     def _enrich_auto_update_state(self, au_state: Dict[str, Any]) -> Dict[str, Any]:
         enriched = dict(au_state or {})
         enriched["canRestartApply"] = bool(IS_FROZEN and sys.platform.startswith("win"))
+        try:
+            sync_active = bool(self.sync_engine.get_sync_progress().get("active"))
+        except Exception:
+            sync_active = False
         enriched["canApplyNow"] = bool(
-            self.mc_manager.local_status == "idle" and not self.sync_engine.is_locked_by_current_machine()
+            self.mc_manager.local_status == "idle"
+            and not self.sync_engine.is_locked_by_current_machine()
+            and not sync_active
         )
         return enriched
 
@@ -130,7 +136,12 @@ class AppContext:
             and os.environ.get("MINERELAY_TEST_MODE") != "1"
         ):
             try:
-                if not self.sync_engine._has_active_cloud_transfer():
+                lock_now = self.sync_engine.get_lock()
+                remote_hosting = (
+                    self.sync_engine._is_lock_effectively_active(lock_now)
+                    and not self.sync_engine.is_locked_by_current_machine(lock_now)
+                )
+                if not remote_hosting and not self.sync_engine._has_active_cloud_transfer():
                     with self.auth_service._config_mutex:
                         fresh = self.sync_engine.load_cluster_config()
                         if fresh and (not fresh.latest_app_version or is_version_older(fresh.latest_app_version, cur_ver)):
@@ -191,7 +202,7 @@ class AppContext:
                 remote_epoch_changed = False
                 logs_reset = False
                 unseen_logs: List[Dict[str, Any]] = []
-                is_remote_active = lock.is_actively_locked() and not self.sync_engine.is_locked_by_current_machine(lock)
+                is_remote_active = self.sync_engine._is_lock_effectively_active(lock) and not self.sync_engine.is_locked_by_current_machine(lock)
 
                 if is_remote_active:
                     cur_epoch = lock.lock_epoch or f"legacy-{lock.machine_id}-{int(lock.started_at)}"
@@ -222,7 +233,7 @@ class AppContext:
                         last_remote_tail_id = cur_tail_id
                         if len(seen_remote_log_ids) > 600:
                             seen_remote_log_ids = set(tel_ids)
-                elif not lock.is_actively_locked():
+                elif not self.sync_engine._is_lock_effectively_active(lock):
                     seen_remote_log_ids.clear()
                     last_remote_epoch = ""
                     last_remote_log_count = 0
@@ -353,12 +364,48 @@ class AppContext:
                     self.sse_clients.remove(s)
 
 
-def _ensure_no_remote_lock(ctx: AppContext, action_desc: str = "perform this action") -> None:
+def _ensure_no_remote_lock(ctx: AppContext, action_desc: str, *, protect_unsynced: bool = False) -> None:
     lock = ctx.sync_engine.get_lock()
-    if lock.is_actively_locked() and not ctx.sync_engine.is_locked_by_current_machine(lock):
+    if protect_unsynced:
+        _ensure_no_local_sync_failed_lock(ctx, action_desc, lock)
+    if ctx.sync_engine._is_lock_effectively_active(lock) and not ctx.sync_engine.is_locked_by_current_machine(lock):
         raise HostLockConflictError(
             f"Cannot {action_desc} while '{lock.host_username}' ({lock.machine_name}) is actively hosting."
         )
+
+
+def _ensure_no_local_sync_failed_lock(ctx: AppContext, action_desc: str, lock: Any = None) -> None:
+    """Blocks idle mutations that could pull over or clobber unsaved local world progress after a failed stop-sync."""
+    if ctx.mc_manager.local_status != "idle":
+        return
+    lock = lock or ctx.sync_engine.get_lock()
+    if ctx.sync_engine.is_locked_by_current_machine(lock) and lock.status == "sync_failed":
+        raise HostLockConflictError(
+            f"Cannot {action_desc} while this machine holds an unsynced recovery lock (status='sync_failed'). "
+            "Create a local backup, retry Stop & Sync, or Force-Unlock first."
+        )
+
+
+def _ensure_local_host_lock_owned(ctx: AppContext, action_desc: str = "perform this action") -> None:
+    """Ensures a locally running/starting server has not lost its host lock or entered fencing."""
+    if getattr(ctx.mc_manager, "_fencing_in_progress", False):
+        raise HostLockConflictError(f"Cannot {action_desc} while host lock fencing is in progress.")
+    _ensure_no_remote_lock(ctx, action_desc)
+    active_epoch = str(getattr(ctx.sync_engine, "_active_lock_epoch", "") or "")
+    if not active_epoch or not ctx.sync_engine.owns_lock(active_epoch):
+        raise HostLockConflictError("This machine does not hold the active host lock.")
+
+
+def _validate_backup_name(raw_name: Any) -> str:
+    req_name = str(raw_name or "").strip()
+    if not req_name or "/" in req_name or "\\" in req_name or "\x00" in req_name or ".." in req_name:
+        raise ValueError("Invalid backup name.")
+    name = Path(req_name).name
+    if not name or name in (".", "..") or not name.lower().endswith(".zip"):
+        raise ValueError("Invalid backup name.")
+    if not all(c.isalnum() or c in (".", "-", "_", " ", "(", ")") for c in name):
+        raise ValueError("Invalid backup name.")
+    return name
 
 
 def _sync_local_lock_machine_name(ctx: AppContext, machine_name: str) -> None:
@@ -367,7 +414,7 @@ def _sync_local_lock_machine_name(ctx: AppContext, machine_name: str) -> None:
     try:
         with ctx.sync_engine._lock_mutex:
             lock = ctx.sync_engine.get_lock()
-            if lock.is_actively_locked() and ctx.sync_engine.is_locked_by_current_machine(lock):
+            if ctx.sync_engine._is_lock_effectively_active(lock) and ctx.sync_engine.is_locked_by_current_machine(lock):
                 if lock.machine_name != machine_name:
                     lock.machine_name = machine_name
                     ctx.sync_engine.save_lock(lock, fsync=True, include_session=True)
@@ -573,7 +620,7 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                     lock = ctx.sync_engine.get_lock()
                     if (
                         ctx.mc_manager.local_status == "idle"
-                        and lock.is_actively_locked()
+                        and ctx.sync_engine._is_lock_effectively_active(lock)
                         and not ctx.sync_engine.is_locked_by_current_machine(lock)
                     ):
                         remote_tel = ctx.sync_engine.read_host_telemetry(expected_epoch=lock.lock_epoch)
@@ -613,7 +660,7 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                     world_info = None
                     if (
                         ctx.mc_manager.local_status == "idle"
-                        and lock.is_actively_locked()
+                        and ctx.sync_engine._is_lock_effectively_active(lock)
                         and not ctx.sync_engine.is_locked_by_current_machine(lock)
                     ):
                         remote_tel = ctx.sync_engine.read_host_telemetry(expected_epoch=lock.lock_epoch)
@@ -633,7 +680,7 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                     world_info = None
                     if (
                         ctx.mc_manager.local_status == "idle"
-                        and lock.is_actively_locked()
+                        and ctx.sync_engine._is_lock_effectively_active(lock)
                         and not ctx.sync_engine.is_locked_by_current_machine(lock)
                     ):
                         remote_tel = ctx.sync_engine.read_host_telemetry(expected_epoch=lock.lock_epoch)
@@ -665,13 +712,7 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                     req_loc = qs.get("location", [""])[0].strip().lower()
                     if req_loc and req_loc not in ("local", "cloud"):
                         raise ValueError("Backup location must be 'local' or 'cloud'.")
-                    if not req_name or "/" in req_name or "\\" in req_name or "\x00" in req_name or ".." in req_name:
-                        raise ValueError("Invalid backup name.")
-                    name = Path(req_name).name
-                    if not name or name in (".", "..") or not name.lower().endswith(".zip"):
-                        raise ValueError("Invalid backup name.")
-                    if not all(c.isalnum() or c in (".", "-", "_", " ", "(", ")") for c in name):
-                        raise ValueError("Invalid backup name.")
+                    name = _validate_backup_name(req_name)
                     resolved = ctx.sync_engine.resolve_backup_path(name, location=req_loc)
                     if not resolved:
                         raise FileNotFoundError(f"Backup '{name}' not found.")
@@ -762,38 +803,58 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                     return
 
                 if path == "/api/app/update/apply":
-                    if ctx.mc_manager.local_status != "idle" or ctx.sync_engine.is_locked_by_current_machine():
+                    got_lc = ctx.mc_manager._lifecycle_lock.acquire(blocking=False)
+                    if not got_lc:
                         raise HostLockConflictError(
                             "Stop the Minecraft server and finish world sync before restarting to apply the update."
                         )
-                    ready = ctx.auto_updater.get_ready_update_path()
-                    if ready is None or not ready.exists() or not ready.is_file():
-                        raise FileNotFoundError("No verified update installer is ready yet.")
-                    au_state = ctx._enrich_auto_update_state(ctx.auto_updater.get_state())
-                    if not (IS_FROZEN and sys.platform.startswith("win")):
+                    got_sync = False
+                    try:
+                        got_sync = ctx.sync_engine._sync_mutex.acquire(blocking=False)
+                        if not got_sync:
+                            raise HostLockConflictError(
+                                "Wait for the active world sync or backup operation to finish before applying the update."
+                            )
+                        if (
+                            ctx.mc_manager.local_status != "idle"
+                            or ctx.sync_engine.is_locked_by_current_machine()
+                            or bool(ctx.sync_engine.get_sync_progress().get("active"))
+                        ):
+                            raise HostLockConflictError(
+                                "Stop the Minecraft server and finish world sync before restarting to apply the update."
+                            )
+                        ready = ctx.auto_updater.get_ready_update_path()
+                        if ready is None or not ready.exists() or not ready.is_file():
+                            raise FileNotFoundError("No verified update installer is ready yet.")
+                        au_state = ctx._enrich_auto_update_state(ctx.auto_updater.get_state())
+                        if not (IS_FROZEN and sys.platform.startswith("win")):
+                            self._send_json(200, {
+                                "applied": False,
+                                "restartScheduled": False,
+                                "version": au_state.get("targetVersion", ""),
+                                "downloadUrl": "/api/app/update/file",
+                                "filePath": str(ready),
+                                "message": "Update downloaded and verified. Running from source — download or launch the updated executable directly.",
+                            })
+                            return
+                        target_exe = Path(sys.executable).resolve()
+                        ctx.auto_updater.spawn_windows_relaunch_helper(
+                            target_exe,
+                            ready,
+                            staged_already=bool(au_state.get("stagedToExe")),
+                            extra_args=sys.argv[1:],
+                        )
                         self._send_json(200, {
-                            "applied": False,
-                            "restartScheduled": False,
+                            "applied": True,
+                            "restartScheduled": True,
                             "version": au_state.get("targetVersion", ""),
-                            "downloadUrl": "/api/app/update/file",
-                            "filePath": str(ready),
-                            "message": "Update downloaded and verified. Running from source — download or launch the updated executable directly.",
                         })
+                        threading.Timer(0.45, lambda: os._exit(0)).start()
                         return
-                    target_exe = Path(sys.executable).resolve()
-                    ctx.auto_updater.spawn_windows_relaunch_helper(
-                        target_exe,
-                        ready,
-                        staged_already=bool(au_state.get("stagedToExe")),
-                        extra_args=sys.argv[1:],
-                    )
-                    self._send_json(200, {
-                        "applied": True,
-                        "restartScheduled": True,
-                        "version": au_state.get("targetVersion", ""),
-                    })
-                    threading.Timer(0.45, lambda: os._exit(0)).start()
-                    return
+                    finally:
+                        if got_sync:
+                            ctx.sync_engine._sync_mutex.release()
+                        ctx.mc_manager._lifecycle_lock.release()
 
                 if path == "/api/setup/init":
                     admin_username = str(body.get("adminUsername", "Admin"))
@@ -801,16 +862,33 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                     custom_passkey = body.get("customPasskey")
                     shared_sync_dir = body.get("sharedSyncDir")
                     machine_name = body.get("machineName")
+                    if shared_sync_dir is not None:
+                        clean_init_dir = str(shared_sync_dir).strip()
+                        if "\x00" in clean_init_dir:
+                            raise ValueError("Invalid Shared Sync Folder path.")
+                        if clean_init_dir.startswith("\\\\") or clean_init_dir.startswith("//"):
+                            raise ValueError("Network UNC paths are not supported for Shared Sync Folder; use a local or mounted drive path.")
+                        shared_sync_dir = clean_init_dir or None
 
-                    cfg, admin_acc, raw_pk, session_tok = ctx.auth_service.initialize_cluster(
-                        admin_username=admin_username,
-                        server_name=server_name,
-                        custom_admin_passkey=custom_passkey,
-                        shared_sync_dir=shared_sync_dir,
-                    )
-                    if machine_name and str(machine_name).strip():
-                        ctx.sync_engine.local_config.machine_name = str(machine_name).strip()
-                        ctx.sync_engine.save_local_config()
+                    got_lc = ctx.mc_manager._lifecycle_lock.acquire(blocking=False)
+                    if not got_lc:
+                        raise HostLockConflictError("Cannot initialize cluster while a server or sync operation is in progress.")
+                    try:
+                        if ctx.mc_manager.local_status != "idle" or ctx.sync_engine.is_locked_by_current_machine():
+                            raise HostLockConflictError("Cannot initialize cluster while this PC is actively hosting or holding a host lock.")
+                        cfg, admin_acc, raw_pk, session_tok = ctx.auth_service.initialize_cluster(
+                            admin_username=admin_username,
+                            server_name=server_name,
+                            custom_admin_passkey=custom_passkey,
+                            shared_sync_dir=shared_sync_dir,
+                        )
+                        if machine_name and str(machine_name).strip():
+                            new_mname = str(machine_name).strip()
+                            if new_mname != ctx.sync_engine.local_config.machine_name:
+                                ctx.sync_engine.local_config.machine_name = new_mname
+                                ctx.sync_engine.save_local_config()
+                    finally:
+                        ctx.mc_manager._lifecycle_lock.release()
                     self._send_json(200, {
                         "initialized": True,
                         "token": session_tok,
@@ -822,29 +900,65 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                     return
 
                 if path == "/api/setup/sync-dir":
-                    if ctx.mc_manager.local_status != "idle":
-                        raise ValueError("Cannot change Shared Sync Folder while the server is active.")
                     new_dir = str(body.get("sharedSyncDir", "")).strip()
                     machine_name = str(body.get("machineName", "")).strip()
                     if not new_dir or "\x00" in new_dir:
                         raise ValueError("Shared Sync Folder path is required.")
                     if new_dir.startswith("\\\\") or new_dir.startswith("//"):
                         raise ValueError("Network UNC paths are not supported for Shared Sync Folder; use a local or mounted drive path.")
-                    transfer_msg = ctx.sync_engine._has_active_cloud_transfer()
-                    if transfer_msg:
-                        raise ValueError(f"{transfer_msg} Wait for cloud sync to finish before switching folders.")
                     target_dir = Path(new_dir)
                     if target_dir.exists() and not target_dir.is_dir():
                         raise ValueError("Selected Shared Sync path is a file, not a directory.")
                     drive_part = os.path.splitdrive(new_dir)[0]
                     if drive_part and not Path(drive_part + os.sep).exists():
                         raise ValueError(f"Shared drive or root folder is not accessible: '{drive_part}'.")
-                    ctx.sync_engine.local_config.shared_sync_dir = new_dir
-                    if machine_name:
-                        ctx.sync_engine.local_config.machine_name = machine_name
-                    ctx.sync_engine.save_local_config()
-                    ctx.sync_engine.reset_sync_state()
-                    cfg = ctx.sync_engine.load_cluster_config()
+
+                    got_lc = ctx.mc_manager._lifecycle_lock.acquire(blocking=False)
+                    if not got_lc:
+                        raise ValueError("Cannot change Shared Sync Folder while a server or sync operation is in progress.")
+                    got_sync = False
+                    try:
+                        if ctx.mc_manager.local_status != "idle":
+                            raise ValueError("Cannot change Shared Sync Folder while the server is active.")
+                        got_sync = ctx.sync_engine._sync_mutex.acquire(blocking=False)
+                        if not got_sync:
+                            raise ValueError("Cannot change Shared Sync Folder while a world sync or backup is in progress.")
+                        transfer_msg = ctx.sync_engine._has_active_cloud_transfer()
+                        if transfer_msg:
+                            raise ValueError(f"{transfer_msg} Wait for cloud sync to finish before switching folders.")
+                        prev_resolved = ctx.sync_engine.shared_dir
+                        target_resolved = target_dir.resolve()
+                        dir_changed = target_resolved != prev_resolved
+                        if dir_changed and ctx.sync_engine.is_locked_by_current_machine():
+                            raise HostLockConflictError(
+                                "Cannot switch Shared Sync Folder while this machine holds an active or unsynced host lock. "
+                                "Stop & Sync or Force-Unlock first."
+                            )
+                        cfg_dirty = False
+                        if dir_changed or ctx.sync_engine.local_config.shared_sync_dir != new_dir:
+                            ctx.sync_engine.local_config.shared_sync_dir = new_dir
+                            cfg_dirty = True
+                        if machine_name and machine_name != ctx.sync_engine.local_config.machine_name:
+                            ctx.sync_engine.local_config.machine_name = machine_name
+                            cfg_dirty = True
+                        if cfg_dirty:
+                            ctx.sync_engine.save_local_config()
+                        if dir_changed:
+                            ctx.sync_engine.reset_sync_state()
+                            ctx._cluster_version_recorded = ""
+                            ctx.mc_manager._world_info_cache = None
+                            ctx.mc_manager._world_info_cache_ts = 0.0
+                            ctx.mc_manager._runtime_json_cache.clear()
+                            if hasattr(ctx.mc_manager, "_remote_log_cutoff_epoch"):
+                                ctx.mc_manager._remote_log_cutoff_epoch = ""
+                                ctx.mc_manager._remote_log_cutoff_id = ""
+                                ctx.mc_manager._remote_log_cutoff_seq = 0
+                                ctx.mc_manager._remote_log_cutoff_ms = 0
+                        cfg = ctx.sync_engine.load_cluster_config()
+                    finally:
+                        if got_sync:
+                            ctx.sync_engine._sync_mutex.release()
+                        ctx.mc_manager._lifecycle_lock.release()
                     ctx.broadcast_event("status_changed", ctx.mc_manager.get_status_summary())
                     self._send_json(200, {
                         "sharedSyncDir": str(ctx.sync_engine.shared_dir),
@@ -892,7 +1006,7 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                     run_sync = (
                         os.environ.get("MINERELAY_TEST_MODE") == "1"
                         or sync_param in ("1", "true", "yes")
-                        or bool(body.get("sync"))
+                        or _safe_bool(body.get("sync"), False)
                     )
                     fn = ctx.mc_manager.start_hosting
                     try:
@@ -921,30 +1035,33 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/server/restart":
                     user = ctx.auth_service.require_auth(token)
-                    if ctx.mc_manager.local_status == "idle":
-                        lock = ctx.sync_engine.get_lock()
-                        if lock.is_actively_locked() and not ctx.sync_engine.is_locked_by_current_machine(lock):
-                            raise HostLockConflictError(
-                                f"Cannot restart active remote server hosted by '{lock.host_username}' ({lock.machine_name})."
-                            )
-                    summary = ctx.mc_manager.restart_hosting(user)
+                    with ctx.mc_manager._lifecycle_lock:
+                        if ctx.mc_manager.local_status == "idle":
+                            lock = ctx.sync_engine.get_lock()
+                            if ctx.sync_engine._is_lock_effectively_active(lock) and not ctx.sync_engine.is_locked_by_current_machine(lock):
+                                raise HostLockConflictError(
+                                    f"Cannot restart active remote server hosted by '{lock.host_username}' ({lock.machine_name})."
+                                )
+                        elif ctx.mc_manager.local_status in ("running", "starting"):
+                            _ensure_local_host_lock_owned(ctx, "restart server")
+                        summary = ctx.mc_manager.restart_hosting(user)
                     self._send_json(200, summary)
                     return
 
                 if path == "/api/server/sync-now":
                     ctx.auth_service.require_auth(token)
-                    lock = ctx.sync_engine.get_lock()
-                    if lock.is_actively_locked() and not ctx.sync_engine.is_locked_by_current_machine(lock):
-                        raise HostLockConflictError(
-                            f"Cannot sync remote server hosted by '{lock.host_username}' ({lock.machine_name})."
-                        )
-                    if ctx.mc_manager.local_status != "running" or not ctx.mc_manager._reached_running:
-                        raise ValueError(
-                            f"Server must be running locally to push a live sync (current status: {ctx.mc_manager.local_status})."
-                        )
-                    if not ctx.sync_engine.owns_lock(ctx.sync_engine._active_lock_epoch):
-                        raise HostLockConflictError("This machine does not hold the active host lock.")
-                    res = ctx.mc_manager.run_live_auto_sync_once(force=True)
+                    with ctx.mc_manager._lifecycle_lock:
+                        lock = ctx.sync_engine.get_lock()
+                        if ctx.sync_engine._is_lock_effectively_active(lock) and not ctx.sync_engine.is_locked_by_current_machine(lock):
+                            raise HostLockConflictError(
+                                f"Cannot sync remote server hosted by '{lock.host_username}' ({lock.machine_name})."
+                            )
+                        if ctx.mc_manager.local_status != "running" or not ctx.mc_manager._reached_running:
+                            raise ValueError(
+                                f"Server must be running locally to push a live sync (current status: {ctx.mc_manager.local_status})."
+                            )
+                        _ensure_local_host_lock_owned(ctx, "push a live sync")
+                        res = ctx.mc_manager.run_live_auto_sync_once(force=True)
                     self._send_json(200, {
                         "result": res,
                         "autoSync": ctx.mc_manager.get_auto_sync_status(),
@@ -1004,17 +1121,24 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/admin/install-jar":
                     ctx.auth_service.require_admin(token)
-                    _ensure_no_remote_lock(ctx, "install or switch server JAR")
-                    if ctx.mc_manager.local_status != "idle":
-                        raise ValueError("Cannot install or switch server JAR while this server is starting or running.")
-                    software = str(body.get("software", "paper"))
-                    version = str(body.get("version", "26.3"))
-                    res = ctx.mc_manager.download_server_jar(software, version)
+                    software = str(body.get("software", "paper")).strip().lower()
+                    if software not in ("paper", "vanilla"):
+                        raise ValueError("software must be 'paper' or 'vanilla'.")
+                    version = str(body.get("version", "26.3")).strip()
+                    if not version:
+                        raise ValueError("version cannot be empty.")
+                    with ctx.mc_manager._lifecycle_lock:
+                        _ensure_no_remote_lock(ctx, "install or switch server JAR")
+                        if ctx.mc_manager.local_status != "idle":
+                            raise ValueError("Cannot install or switch server JAR while this server is starting or running.")
+                        _ensure_no_local_sync_failed_lock(ctx, "install or switch server JAR")
+                        res = ctx.mc_manager.download_server_jar(software, version)
                     self._send_json(200, res)
                     return
 
                 if path == "/api/admin/players":
                     ctx.auth_service.require_admin(token)
+                    _ensure_no_remote_lock(ctx, "perform player management actions", protect_unsynced=True)
                     action = str(body.get("action", ""))
                     username = str(body.get("username", ""))
                     reason = str(body.get("value") or body.get("reason", "Banned by Admin"))
@@ -1024,6 +1148,7 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/admin/plugins/install":
                     ctx.auth_service.require_admin(token)
+                    _ensure_no_remote_lock(ctx, "install plugins", protect_unsynced=True)
                     project_id = str(body.get("projectId", ""))
                     title = str(body.get("title", ""))
                     res = ctx.mc_manager.install_modrinth_plugin(project_id, title=title)
@@ -1032,52 +1157,61 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/admin/plugins/toggle":
                     ctx.auth_service.require_admin(token)
+                    _ensure_no_remote_lock(ctx, "toggle plugins", protect_unsynced=True)
                     filename = str(body.get("filename", ""))
                     self._send_json(200, {"plugins": ctx.mc_manager.toggle_plugin(filename)})
                     return
 
                 if path == "/api/admin/backups":
                     admin_user = ctx.auth_service.require_admin(token)
-                    lock = ctx.sync_engine.get_lock()
-                    if ctx.mc_manager.local_status not in ("idle", "running"):
-                        raise ValueError(f"Cannot create backup while server is in '{ctx.mc_manager.local_status}' state.")
-                    if ctx.mc_manager.local_status == "idle":
-                        if lock.is_actively_locked() and not ctx.sync_engine.is_locked_by_current_machine(lock):
-                            raise HostLockConflictError(
-                                f"Cannot create snapshot while '{lock.host_username}' ({lock.machine_name}) holds the host lock."
-                            )
-                        ctx.sync_engine.ensure_runtime_synced_when_idle(strict=True)
                     label = str(body.get("label", "manual"))
                     scope = str(body.get("scope", "cloud") or "cloud").strip().lower()
                     if scope not in ("local", "cloud"):
                         raise ValueError("Backup scope must be 'local' or 'cloud'.")
-                    res = ctx.mc_manager.flush_and_backup_live_world(
-                        label=label,
-                        host_username=admin_user.username,
-                        scope=scope,
-                    )
+                    with ctx.mc_manager._lifecycle_lock:
+                        if ctx.mc_manager.local_status not in ("idle", "running"):
+                            raise ValueError(f"Cannot create backup while server is in '{ctx.mc_manager.local_status}' state.")
+                        lock = ctx.sync_engine.get_lock()
+                        if ctx.sync_engine._is_lock_effectively_active(lock) and not ctx.sync_engine.is_locked_by_current_machine(lock):
+                            raise HostLockConflictError(
+                                f"Cannot create snapshot while '{lock.host_username}' ({lock.machine_name}) holds the host lock."
+                            )
+                        if ctx.mc_manager.local_status == "running":
+                            if not ctx.mc_manager._reached_running:
+                                raise ValueError("Cannot create backup before the server finishes starting.")
+                            _ensure_local_host_lock_owned(ctx, "create a live backup")
+                        else:
+                            # When idle and NOT holding a local lock (e.g. sync_failed unsaved local world),
+                            # ensure runtime matches latest cloud snapshot before creating the backup.
+                            if not ctx.sync_engine.is_locked_by_current_machine(lock):
+                                ctx.sync_engine.ensure_runtime_synced_when_idle(strict=True)
+                        res = ctx.mc_manager.flush_and_backup_live_world(
+                            label=label,
+                            host_username=admin_user.username,
+                            scope=scope,
+                        )
                     self._send_json(200, {"result": res, "backups": ctx.sync_engine.list_backups()})
                     return
 
                 if path == "/api/admin/backups/restore":
                     ctx.auth_service.require_admin(token)
-                    lock = ctx.sync_engine.get_lock()
-                    if ctx.mc_manager.local_status != "idle":
-                        raise ValueError("Cannot restore backup while this server is running or starting. Click Stop & Sync first.")
-                    if lock.is_actively_locked():
-                        raise HostLockConflictError(
-                            f"Cannot restore backup while '{lock.host_username}' ({lock.machine_name}) is actively hosting. Stop the server or Force-Unlock in Zero-Port-Forward & Sync first."
-                        )
-                    name = str(body.get("name", "")).strip()
-                    if not name:
-                        raise ValueError("Backup name is required.")
-                    location = str(body.get("location", "") or "").strip().lower()
-                    if location and location not in ("local", "cloud"):
-                        raise ValueError("Backup location must be 'local' or 'cloud'.")
-                    res = ctx.sync_engine.restore_backup(name, location=location)
-                    ctx.mc_manager._world_info_cache = None
-                    ctx.mc_manager._world_info_cache_ts = 0.0
-                    ctx.mc_manager._runtime_json_cache.clear()
+                    with ctx.mc_manager._lifecycle_lock:
+                        if ctx.mc_manager.local_status != "idle":
+                            raise ValueError("Cannot restore backup while this server is running or starting. Click Stop & Sync first.")
+                        lock = ctx.sync_engine.get_lock()
+                        if ctx.sync_engine._is_lock_effectively_active(lock):
+                            raise HostLockConflictError(
+                                f"Cannot restore backup while '{lock.host_username}' ({lock.machine_name}) is actively hosting. Stop the server or Force-Unlock in Zero-Port-Forward & Sync first."
+                            )
+                        _ensure_no_local_sync_failed_lock(ctx, "restore a backup")
+                        name = _validate_backup_name(body.get("name", ""))
+                        location = str(body.get("location", "") or "").strip().lower()
+                        if location and location not in ("local", "cloud"):
+                            raise ValueError("Backup location must be 'local' or 'cloud'.")
+                        res = ctx.sync_engine.restore_backup(name, location=location)
+                        ctx.mc_manager._world_info_cache = None
+                        ctx.mc_manager._world_info_cache_ts = 0.0
+                        ctx.mc_manager._runtime_json_cache.clear()
                     ctx.mc_manager._log(f"Restored world backup '{name}' to runtime and shared snapshot.", "INFO", "SyncEngine")
                     ctx.mc_manager._emit("status_changed", ctx.mc_manager.get_status_summary())
                     res["properties"] = ctx.mc_manager.get_server_properties()
@@ -1089,15 +1223,23 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/admin/backups/prune-cloud":
                     ctx.auth_service.require_admin(token)
-                    _ensure_no_remote_lock(ctx, "prune cloud backups")
-                    if ctx.mc_manager.local_status != "idle":
-                        raise HostLockConflictError("Cannot prune cloud backups while the local server is running or transitioning.")
                     keep = 0
                     if "keep" in body:
                         keep = self._require_int(body["keep"], "keep")
                         if keep < 0 or keep > 20:
                             raise ValueError("keep must be between 0 and 20.")
-                    res = ctx.sync_engine.prune_cloud_backups(keep=keep)
+                    with ctx.mc_manager._lifecycle_lock:
+                        _ensure_no_remote_lock(ctx, "prune cloud backups")
+                        if ctx.mc_manager.local_status != "idle":
+                            raise HostLockConflictError("Cannot prune cloud backups while the local server is running or transitioning.")
+                        lock = ctx.sync_engine.get_lock()
+                        if ctx.sync_engine._is_lock_effectively_active(lock):
+                            raise HostLockConflictError("Cannot prune cloud backups while an active host lock is held.")
+                        _ensure_no_local_sync_failed_lock(ctx, "prune cloud backups")
+                        transfer_msg = ctx.sync_engine._has_active_cloud_transfer()
+                        if transfer_msg:
+                            raise RuntimeError(f"{transfer_msg} Wait for cloud sync to finish before pruning cloud backups.")
+                        res = ctx.sync_engine.prune_cloud_backups(keep=keep)
                     removed_cnt = int(res.get("removedCount", 0) or 0)
                     freed_mb = round(float(res.get("freedBytes", 0) or 0) / (1024.0 * 1024.0), 2)
                     ctx.mc_manager._log(
@@ -1116,16 +1258,20 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/admin/backups/push-cloud":
                     ctx.auth_service.require_admin(token)
-                    _ensure_no_remote_lock(ctx, "push local backups to Shared Drive")
-                    if ctx.mc_manager.local_status not in ("idle", "running"):
-                        raise HostLockConflictError(
-                            f"Cannot push local backups while the server is transitioning ({ctx.mc_manager.local_status})."
-                        )
-                    push_all = bool(body.get("all", False))
-                    name = str(body.get("name", "") or "").strip()
-                    if not push_all and not name:
+                    push_all = _safe_bool(body.get("all"), False)
+                    raw_name = str(body.get("name", "") or "").strip()
+                    if not push_all and not raw_name:
                         raise ValueError("Backup name is required unless 'all' is true.")
-                    res = ctx.sync_engine.push_local_backup_to_cloud(backup_name=name, push_all=push_all)
+                    name = "" if push_all else _validate_backup_name(raw_name)
+                    with ctx.mc_manager._lifecycle_lock:
+                        _ensure_no_remote_lock(ctx, "push local backups to Shared Drive")
+                        if ctx.mc_manager.local_status not in ("idle", "running"):
+                            raise HostLockConflictError(
+                                f"Cannot push local backups while the server is transitioning ({ctx.mc_manager.local_status})."
+                            )
+                        if ctx.mc_manager.local_status == "running":
+                            _ensure_local_host_lock_owned(ctx, "push local backups to Shared Drive")
+                        res = ctx.sync_engine.push_local_backup_to_cloud(backup_name=name, push_all=push_all)
                     pushed_cnt = int(res.get("pushedCount", 0) or 0)
                     pushed_mb = round(float(res.get("pushedBytes", 0) or 0) / (1024.0 * 1024.0), 2)
                     if pushed_cnt > 0:
@@ -1145,6 +1291,7 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/admin/files/write":
                     ctx.auth_service.require_admin(token)
+                    _ensure_no_remote_lock(ctx, "edit server files", protect_unsynced=True)
                     rel_path = str(body.get("path", "")).strip()
                     if not rel_path:
                         raise ValueError("File path cannot be empty.")
@@ -1154,6 +1301,7 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/admin/files/upload":
                     ctx.auth_service.require_admin(token)
+                    _ensure_no_remote_lock(ctx, "upload server files", protect_unsynced=True)
                     rel_dir = str(body.get("dir", ""))
                     filename = str(body.get("filename", "")).strip()
                     if not filename:
@@ -1185,23 +1333,27 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/admin/force-unlock":
                     ctx.auth_service.require_admin(token)
-                    if ctx.mc_manager.local_status != "idle":
-                        raise HostLockConflictError(
-                            "Cannot Force-Unlock while the server is running or transitioning on this PC. Click 'Stop & Sync World' instead."
-                        )
-                    lock = ctx.sync_engine.force_unlock()
-                    ctx.mc_manager._world_info_cache = None
-                    if hasattr(ctx.mc_manager, "_java_cache"):
-                        ctx.mc_manager._java_cache.clear()
-                    if hasattr(ctx.mc_manager, "_remote_log_cutoff_epoch"):
-                        ctx.mc_manager._remote_log_cutoff_epoch = ""
-                        ctx.mc_manager._remote_log_cutoff_id = ""
-                        ctx.mc_manager._remote_log_cutoff_seq = 0
-                        ctx.mc_manager._remote_log_cutoff_ms = 0
-                    try:
-                        ctx.sync_engine.ensure_runtime_synced_when_idle(strict=False)
-                    except Exception:
-                        pass
+                    with ctx.mc_manager._lifecycle_lock:
+                        if ctx.mc_manager.local_status != "idle":
+                            raise HostLockConflictError(
+                                "Cannot Force-Unlock while the server is running or transitioning on this PC. Click 'Stop & Sync World' instead."
+                            )
+                        current = ctx.sync_engine.get_lock()
+                        if current.status == "sync_failed" and ctx.sync_engine.is_locked_by_current_machine(current):
+                            ctx.sync_engine.save_recovery_backup("force-unlock")
+                        lock = ctx.sync_engine.force_unlock()
+                        ctx.mc_manager._world_info_cache = None
+                        if hasattr(ctx.mc_manager, "_java_cache"):
+                            ctx.mc_manager._java_cache.clear()
+                        if hasattr(ctx.mc_manager, "_remote_log_cutoff_epoch"):
+                            ctx.mc_manager._remote_log_cutoff_epoch = ""
+                            ctx.mc_manager._remote_log_cutoff_id = ""
+                            ctx.mc_manager._remote_log_cutoff_seq = 0
+                            ctx.mc_manager._remote_log_cutoff_ms = 0
+                        try:
+                            ctx.sync_engine.ensure_runtime_synced_when_idle(strict=False)
+                        except Exception:
+                            pass
                     ctx.mc_manager._log("Emergency Force-Unlock executed by Admin.", "WARN", "SyncEngine")
                     ctx.broadcast_event("status_changed", ctx.mc_manager.get_status_summary())
                     ctx.broadcast_event("players_updated", ctx.mc_manager.get_players_data())
@@ -1217,15 +1369,19 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                     raw_dis_end = body.get("disableEnd") if body.get("disableEnd") is not None else body.get("disable-end")
                     disable_end = _safe_bool(raw_dis_end) if raw_dis_end is not None else None
                     backup_existing = _safe_bool(body.get("backupExisting"), True)
-                    res = ctx.mc_manager.generate_new_world(
-                        mode=mode,
-                        seed=seed,
-                        level_type=str(level_type) if level_type is not None else None,
-                        generate_structures=_safe_bool(generate_structures) if generate_structures is not None else None,
-                        disable_end=disable_end,
-                        backup_existing=backup_existing,
-                        user=admin_user,
-                    )
+                    with ctx.mc_manager._lifecycle_lock:
+                        _ensure_no_remote_lock(ctx, "reset the world map", protect_unsynced=True)
+                        if ctx.mc_manager.local_status in ("running", "starting"):
+                            _ensure_local_host_lock_owned(ctx, "reset the world map")
+                        res = ctx.mc_manager.generate_new_world(
+                            mode=mode,
+                            seed=seed,
+                            level_type=str(level_type) if level_type is not None else None,
+                            generate_structures=_safe_bool(generate_structures) if generate_structures is not None else None,
+                            disable_end=disable_end,
+                            backup_existing=backup_existing,
+                            user=admin_user,
+                        )
                     self._send_json(200, res)
                     return
 
@@ -1246,6 +1402,7 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/admin/properties":
                     ctx.auth_service.require_admin(token)
+                    _ensure_no_remote_lock(ctx, "modify server properties", protect_unsynced=True)
                     updates = body.get("properties", body)
                     if not isinstance(updates, dict):
                         raise ValueError("Properties must be an object.")
@@ -1259,7 +1416,7 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path == "/api/admin/gamerules":
                     ctx.auth_service.require_admin(token)
-                    _ensure_no_remote_lock(ctx, "modify gamerules")
+                    _ensure_no_remote_lock(ctx, "modify gamerules", protect_unsynced=True)
                     updates = body.get("gamerules", body)
                     if not isinstance(updates, dict):
                         raise ValueError("Gamerules must be an object.")
@@ -1271,137 +1428,195 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                 if path == "/api/admin/settings":
                     ctx.auth_service.require_admin(token)
                     auto_sync_changed = False
-                    with ctx.auth_service._config_mutex:
-                        cfg = ctx.sync_engine.load_cluster_config()
-                        if not cfg:
-                            raise ValueError("Cluster not initialized.")
+                    runtime_keys = {
+                        "serverPort",
+                        "mcSoftware",
+                        "mcVersion",
+                        "memoryMinMb",
+                        "memoryMaxMb",
+                        "javaPath",
+                        "jvmFlags",
+                        "tunnelEnabled",
+                        "tunnelProvider",
+                    }
+                    lifecycle_ctx = ctx.mc_manager._lifecycle_lock if (runtime_keys & set(body.keys())) else None
+                    if lifecycle_ctx is not None:
+                        lifecycle_ctx.acquire()
+                    try:
+                        port_changed = False
 
-                        old_port = cfg.server_port
-                        old_public_join_address = cfg.public_join_address
+                        def _apply_validated_fields(target_cfg: Any) -> bool:
+                            cfg_before = target_cfg.to_dict(include_secrets=True)
+                            if "serverName" in body:
+                                target_cfg.server_name = str(body["serverName"]).strip() or target_cfg.server_name
+                            target_cfg.mc_software = new_sw
+                            target_cfg.mc_version = new_ver
+                            target_cfg.memory_min_mb = new_mem_min
+                            target_cfg.memory_max_mb = new_mem_max
+                            target_cfg.java_path = new_java_path
+                            target_cfg.jvm_flags = new_jvm_flags
+                            target_cfg.server_port = new_port
+                            target_cfg.tunnel_enabled = new_tunnel_enabled
+                            target_cfg.tunnel_provider = new_tunnel_provider
+                            if "publicJoinAddress" in body:
+                                target_cfg.public_join_address = str(body["publicJoinAddress"]).strip()
+                            if "gitSyncEnabled" in body:
+                                target_cfg.git_sync_enabled = _safe_bool(body["gitSyncEnabled"], target_cfg.git_sync_enabled)
+                            if "autoBackupOnStop" in body:
+                                target_cfg.auto_backup_on_stop = _safe_bool(body["autoBackupOnStop"], target_cfg.auto_backup_on_stop)
+                            target_cfg.max_backups = new_max_backups
+                            if "cloudBackupOnStop" in body:
+                                target_cfg.cloud_backup_on_stop = _safe_bool(body["cloudBackupOnStop"], target_cfg.cloud_backup_on_stop)
+                            target_cfg.max_cloud_backups = new_max_cloud_backups
+                            target_cfg.idle_shutdown_minutes = new_idle_min
+                            target_cfg.auto_sync_interval_minutes = new_sync_min
+                            return target_cfg.to_dict(include_secrets=True) != cfg_before
 
-                        # Validate all inputs first so malformed payloads always raise 400
-                        new_sw = cfg.mc_software
-                        if "mcSoftware" in body:
-                            new_sw = str(body["mcSoftware"]).strip().lower()
-                            if new_sw not in ("paper", "vanilla"):
-                                raise ValueError("mcSoftware must be 'paper' or 'vanilla'.")
+                        with ctx.auth_service._config_mutex:
+                            cfg = ctx.sync_engine.load_cluster_config()
+                            if not cfg:
+                                raise ValueError("Cluster not initialized.")
 
-                        new_ver = cfg.mc_version
-                        if "mcVersion" in body:
-                            new_ver = str(body["mcVersion"]).strip()
-                            if not new_ver:
-                                raise ValueError("mcVersion cannot be empty.")
+                            old_port = cfg.server_port
+                            old_public_join_address = cfg.public_join_address
 
-                        new_mem_min = max(512, self._require_int(body["memoryMinMb"], "memoryMinMb")) if "memoryMinMb" in body else cfg.memory_min_mb
-                        new_mem_max = max(512, self._require_int(body["memoryMaxMb"], "memoryMaxMb")) if "memoryMaxMb" in body else cfg.memory_max_mb
-                        if new_mem_min > new_mem_max:
-                            if "memoryMaxMb" in body and "memoryMinMb" not in body:
-                                new_mem_min = new_mem_max
-                            else:
-                                new_mem_max = new_mem_min
+                            # Validate ALL inputs first so malformed payloads always raise 400 before any disk/cloud write
+                            new_sw = cfg.mc_software
+                            if "mcSoftware" in body:
+                                new_sw = str(body["mcSoftware"]).strip().lower()
+                                if new_sw not in ("paper", "vanilla"):
+                                    raise ValueError("mcSoftware must be 'paper' or 'vanilla'.")
 
-                        new_java_path = str(body["javaPath"]).strip() or "java" if "javaPath" in body else cfg.java_path
-                        new_jvm_flags = str(body["jvmFlags"]).strip() if "jvmFlags" in body else cfg.jvm_flags
+                            new_ver = cfg.mc_version
+                            if "mcVersion" in body:
+                                new_ver = str(body["mcVersion"]).strip()
+                                if not new_ver:
+                                    raise ValueError("mcVersion cannot be empty.")
 
-                        new_port = cfg.server_port
-                        if "serverPort" in body:
-                            new_port = self._require_int(body["serverPort"], "serverPort")
-                            if not (1 <= new_port <= 65535):
-                                raise ValueError("Server port must be between 1 and 65535.")
+                            new_mem_min = max(512, self._require_int(body["memoryMinMb"], "memoryMinMb")) if "memoryMinMb" in body else cfg.memory_min_mb
+                            new_mem_max = max(512, self._require_int(body["memoryMaxMb"], "memoryMaxMb")) if "memoryMaxMb" in body else cfg.memory_max_mb
+                            if new_mem_min > new_mem_max:
+                                if "memoryMaxMb" in body and "memoryMinMb" not in body:
+                                    new_mem_min = new_mem_max
+                                else:
+                                    new_mem_max = new_mem_min
 
-                        new_tunnel_enabled = (
-                            _safe_bool(body["tunnelEnabled"], cfg.tunnel_enabled)
-                            if "tunnelEnabled" in body
-                            else cfg.tunnel_enabled
-                        )
-                        new_tunnel_provider = (
-                            str(body["tunnelProvider"]).strip().lower()
-                            if "tunnelProvider" in body
-                            else cfg.tunnel_provider
-                        )
-                        if new_tunnel_provider not in ("playit", "custom", "none"):
-                            raise ValueError("tunnelProvider must be 'playit', 'custom', or 'none'.")
+                            new_java_path = str(body["javaPath"]).strip() or "java" if "javaPath" in body else cfg.java_path
+                            new_jvm_flags = str(body["jvmFlags"]).strip() if "jvmFlags" in body else cfg.jvm_flags
 
-                        new_idle_min = cfg.idle_shutdown_minutes
-                        if "idleShutdownMinutes" in body:
-                            new_idle_min = self._require_int(body["idleShutdownMinutes"], "idleShutdownMinutes")
-                            if new_idle_min < 0 or new_idle_min > AUTO_SYNC_MAX_MINUTES:
-                                raise ValueError(f"idleShutdownMinutes must be between 0 and {AUTO_SYNC_MAX_MINUTES}.")
+                            new_port = cfg.server_port
+                            if "serverPort" in body:
+                                new_port = self._require_int(body["serverPort"], "serverPort")
+                                if not (1 <= new_port <= 65535):
+                                    raise ValueError("Server port must be between 1 and 65535.")
 
-                        new_sync_min = cfg.auto_sync_interval_minutes
-                        if "autoSyncIntervalMinutes" in body:
-                            new_sync_min = self._require_int(body["autoSyncIntervalMinutes"], "autoSyncIntervalMinutes")
-                            if new_sync_min < 0 or new_sync_min > AUTO_SYNC_MAX_MINUTES:
-                                raise ValueError(
-                                    f"autoSyncIntervalMinutes must be 0 (disabled) or between 1 and {AUTO_SYNC_MAX_MINUTES}."
-                                )
+                            new_tunnel_enabled = (
+                                _safe_bool(body["tunnelEnabled"], cfg.tunnel_enabled)
+                                if "tunnelEnabled" in body
+                                else cfg.tunnel_enabled
+                            )
+                            new_tunnel_provider = (
+                                str(body["tunnelProvider"]).strip().lower()
+                                if "tunnelProvider" in body
+                                else cfg.tunnel_provider
+                            )
+                            if new_tunnel_provider not in ("playit", "custom", "none"):
+                                raise ValueError("tunnelProvider must be 'playit', 'custom', or 'none'.")
 
-                        new_max_cloud_backups = getattr(cfg, "max_cloud_backups", 2)
-                        if "maxCloudBackups" in body:
-                            new_max_cloud_backups = self._require_int(body["maxCloudBackups"], "maxCloudBackups")
-                            if new_max_cloud_backups < 0 or new_max_cloud_backups > 20:
-                                raise ValueError("maxCloudBackups must be between 0 and 20.")
+                            new_max_backups = (
+                                max(1, self._require_int(body["maxBackups"], "maxBackups"))
+                                if "maxBackups" in body
+                                else cfg.max_backups
+                            )
 
-                        runtime_fields_changed = any([
-                            new_port != cfg.server_port,
-                            new_sw != cfg.mc_software,
-                            new_ver != cfg.mc_version,
-                            new_mem_min != cfg.memory_min_mb,
-                            new_mem_max != cfg.memory_max_mb,
-                            new_java_path != cfg.java_path,
-                            new_jvm_flags != cfg.jvm_flags,
-                            new_tunnel_enabled != cfg.tunnel_enabled,
-                            new_tunnel_provider != cfg.tunnel_provider,
-                        ])
-                        if runtime_fields_changed:
-                            if ctx.mc_manager.local_status != "idle":
-                                raise HostLockConflictError(
-                                    "Stop the local server before changing startup/JVM/port/tunnel-provider settings."
-                                )
-                            _ensure_no_remote_lock(ctx, "change startup, port, or tunnel-provider settings")
+                            new_idle_min = cfg.idle_shutdown_minutes
+                            if "idleShutdownMinutes" in body:
+                                new_idle_min = self._require_int(body["idleShutdownMinutes"], "idleShutdownMinutes")
+                                if new_idle_min < 0 or new_idle_min > AUTO_SYNC_MAX_MINUTES:
+                                    raise ValueError(f"idleShutdownMinutes must be between 0 and {AUTO_SYNC_MAX_MINUTES}.")
 
-                        if "serverName" in body:
-                            cfg.server_name = str(body["serverName"]).strip() or cfg.server_name
-                        cfg.mc_software = new_sw
-                        cfg.mc_version = new_ver
-                        cfg.memory_min_mb = new_mem_min
-                        cfg.memory_max_mb = new_mem_max
-                        cfg.java_path = new_java_path
-                        cfg.jvm_flags = new_jvm_flags
-                        if new_port != old_port:
+                            new_sync_min = cfg.auto_sync_interval_minutes
+                            if "autoSyncIntervalMinutes" in body:
+                                new_sync_min = self._require_int(body["autoSyncIntervalMinutes"], "autoSyncIntervalMinutes")
+                                if new_sync_min < 0 or new_sync_min > AUTO_SYNC_MAX_MINUTES:
+                                    raise ValueError(
+                                        f"autoSyncIntervalMinutes must be 0 (disabled) or between 1 and {AUTO_SYNC_MAX_MINUTES}."
+                                    )
+
+                            new_max_cloud_backups = getattr(cfg, "max_cloud_backups", 2)
+                            if "maxCloudBackups" in body:
+                                new_max_cloud_backups = self._require_int(body["maxCloudBackups"], "maxCloudBackups")
+                                if new_max_cloud_backups < 0 or new_max_cloud_backups > 20:
+                                    raise ValueError("maxCloudBackups must be between 0 and 20.")
+
+                            runtime_fields_changed = any([
+                                new_port != cfg.server_port,
+                                new_sw != cfg.mc_software,
+                                new_ver != cfg.mc_version,
+                                new_mem_min != cfg.memory_min_mb,
+                                new_mem_max != cfg.memory_max_mb,
+                                new_java_path != cfg.java_path,
+                                new_jvm_flags != cfg.jvm_flags,
+                                new_tunnel_enabled != cfg.tunnel_enabled,
+                                new_tunnel_provider != cfg.tunnel_provider,
+                            ])
+                            if runtime_fields_changed:
+                                if ctx.mc_manager.local_status != "idle":
+                                    raise HostLockConflictError(
+                                        "Stop the local server before changing startup/JVM/port/tunnel-provider settings."
+                                    )
+                                _ensure_no_remote_lock(ctx, "change startup, port, or tunnel-provider settings", protect_unsynced=True)
+
+                            port_changed = new_port != old_port
+                            if not port_changed:
+                                auto_sync_changed = new_sync_min != cfg.auto_sync_interval_minutes
+                                if _apply_validated_fields(cfg):
+                                    ctx.sync_engine.save_cluster_config(cfg)
+
+                        if port_changed:
+                            # Update server.properties OUTSIDE _config_mutex (still under _lifecycle_lock)
+                            # to keep canonical lock order _lifecycle_lock -> _sync_mutex -> _config_mutex.
                             ctx.mc_manager.update_server_properties({"server-port": str(new_port)})
-                            cfg.server_port = new_port
-                        cfg.tunnel_enabled = new_tunnel_enabled
-                        cfg.tunnel_provider = new_tunnel_provider
-                        if "publicJoinAddress" in body:
-                            cfg.public_join_address = str(body["publicJoinAddress"]).strip()
-                        if "gitSyncEnabled" in body:
-                            cfg.git_sync_enabled = _safe_bool(body["gitSyncEnabled"], cfg.git_sync_enabled)
-                        if "autoBackupOnStop" in body:
-                            cfg.auto_backup_on_stop = _safe_bool(body["autoBackupOnStop"], cfg.auto_backup_on_stop)
-                        if "maxBackups" in body:
-                            cfg.max_backups = max(1, self._require_int(body["maxBackups"], "maxBackups"))
-                        if "cloudBackupOnStop" in body:
-                            cfg.cloud_backup_on_stop = _safe_bool(body["cloudBackupOnStop"], cfg.cloud_backup_on_stop)
-                        cfg.max_cloud_backups = new_max_cloud_backups
-                        cfg.idle_shutdown_minutes = new_idle_min
-                        auto_sync_changed = new_sync_min != cfg.auto_sync_interval_minutes
-                        cfg.auto_sync_interval_minutes = new_sync_min
-
-                        ctx.sync_engine.save_cluster_config(cfg)
+                            with ctx.auth_service._config_mutex:
+                                cfg = ctx.sync_engine.load_cluster_config()
+                                if not cfg:
+                                    raise ValueError("Cluster not initialized.")
+                                if ctx.mc_manager.local_status != "idle":
+                                    raise HostLockConflictError(
+                                        "Stop the local server before changing startup/JVM/port/tunnel-provider settings."
+                                    )
+                                _ensure_no_remote_lock(ctx, "change startup, port, or tunnel-provider settings", protect_unsynced=True)
+                                # Another request may have changed unrelated settings during the port write.
+                                if "maxBackups" not in body:
+                                    new_max_backups = cfg.max_backups
+                                if "maxCloudBackups" not in body:
+                                    new_max_cloud_backups = cfg.max_cloud_backups
+                                if "idleShutdownMinutes" not in body:
+                                    new_idle_min = cfg.idle_shutdown_minutes
+                                if "autoSyncIntervalMinutes" not in body:
+                                    new_sync_min = cfg.auto_sync_interval_minutes
+                                auto_sync_changed = new_sync_min != cfg.auto_sync_interval_minutes
+                                if _apply_validated_fields(cfg):
+                                    ctx.sync_engine.save_cluster_config(cfg)
+                    finally:
+                        if lifecycle_ctx is not None:
+                            lifecycle_ctx.release()
 
                     if "machineName" in body and str(body["machineName"]).strip():
                         new_mname = str(body["machineName"]).strip()
-                        ctx.sync_engine.local_config.machine_name = new_mname
-                        ctx.sync_engine.save_local_config()
+                        if new_mname != ctx.sync_engine.local_config.machine_name:
+                            ctx.sync_engine.local_config.machine_name = new_mname
+                            ctx.sync_engine.save_local_config()
                         _sync_local_lock_machine_name(ctx, new_mname)
 
                     # If active lock is held locally, update or clear publicJoinAddress cleanly
                     if ctx.sync_engine.is_locked_by_current_machine() and "publicJoinAddress" in body:
+                        cur_lk = ctx.sync_engine.get_lock()
                         if cfg.public_join_address:
                             with ctx.tunnel_manager._mutex:
                                 ctx.tunnel_manager.public_address = cfg.public_join_address
-                            ctx.sync_engine.update_lock_state(public_address=cfg.public_join_address)
+                            if cur_lk.public_address != cfg.public_join_address:
+                                ctx.sync_engine.update_lock_state(public_address=cfg.public_join_address)
                         else:
                             with ctx.tunnel_manager._mutex:
                                 prev_pub = ctx.tunnel_manager.public_address
@@ -1413,7 +1628,8 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
                                         else ""
                                     )
                                 effective_pub = ctx.tunnel_manager.public_address
-                            ctx.sync_engine.update_lock_state(public_address=effective_pub)
+                            if cur_lk.public_address != effective_pub:
+                                ctx.sync_engine.update_lock_state(public_address=effective_pub)
 
                     if auto_sync_changed and hasattr(ctx.mc_manager, "notify_auto_sync_schedule_changed"):
                         ctx.mc_manager.notify_auto_sync_schedule_changed()
@@ -1454,25 +1670,38 @@ def create_request_handler(ctx: AppContext, public_dir: Path):
 
                 if path.startswith("/api/admin/backups/"):
                     ctx.auth_service.require_admin(token)
-                    _ensure_no_remote_lock(ctx, "delete backups")
-                    if ctx.mc_manager.local_status != "idle":
-                        raise HostLockConflictError("Cannot delete backups while the local server is running or transitioning.")
-                    name = unquote(path.split("/api/admin/backups/", 1)[1])
+                    raw_name = unquote(path.split("/api/admin/backups/", 1)[1])
                     location = qs.get("location", [""])[0].strip().lower()
                     if location and location not in ("local", "cloud"):
                         raise ValueError("Backup location must be 'local' or 'cloud'.")
-                    ctx.sync_engine.delete_backup(name, location=location)
+                    name = _validate_backup_name(raw_name)
+                    with ctx.mc_manager._lifecycle_lock:
+                        _ensure_no_remote_lock(ctx, "delete backups")
+                        if ctx.mc_manager.local_status != "idle":
+                            raise HostLockConflictError("Cannot delete backups while the local server is running or transitioning.")
+                        lock = ctx.sync_engine.get_lock()
+                        if ctx.sync_engine._is_lock_effectively_active(lock):
+                            raise HostLockConflictError("Cannot delete backups while an active host lock is held.")
+                        _ensure_no_local_sync_failed_lock(ctx, "delete backups")
+                        resolved = ctx.sync_engine.resolve_backup_path(name, location=location)
+                        if resolved and resolved[1] == "cloud":
+                            transfer_msg = ctx.sync_engine._has_active_cloud_transfer()
+                            if transfer_msg:
+                                raise RuntimeError(f"{transfer_msg} Wait for cloud sync to finish before deleting cloud backups.")
+                        ctx.sync_engine.delete_backup(name, location=location)
                     self._send_json(200, {"backups": ctx.sync_engine.list_backups()})
                     return
 
                 if path == "/api/admin/plugins":
                     ctx.auth_service.require_admin(token)
+                    _ensure_no_remote_lock(ctx, "delete plugins", protect_unsynced=True)
                     filename = qs.get("filename", [""])[0]
                     self._send_json(200, {"plugins": ctx.mc_manager.delete_plugin(filename)})
                     return
 
                 if path == "/api/admin/files":
                     ctx.auth_service.require_admin(token)
+                    _ensure_no_remote_lock(ctx, "delete server files", protect_unsynced=True)
                     rel_path = qs.get("path", [""])[0]
                     self._send_json(200, ctx.mc_manager.delete_runtime_file(rel_path))
                     return
