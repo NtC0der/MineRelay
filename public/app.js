@@ -120,7 +120,7 @@ function hideVersionModal(persistDismiss = false) {
 function renderVersionCheck(versionCheck) {
   if (!versionCheck || typeof versionCheck !== "object") return;
   state.versionCheck = versionCheck;
-  const curVer = String(versionCheck.currentVersion || "1.0.7");
+  const curVer = String(versionCheck.currentVersion || "1.0.8");
   const latestVer = String(versionCheck.latestVersion || "");
   const isOutdated = Boolean(versionCheck.isOutdated && latestVer);
   const relUrl = versionCheck.releaseUrl || "https://github.com/NtC0der/MineRelay/releases/latest";

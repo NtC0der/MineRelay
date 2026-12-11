@@ -10,7 +10,7 @@ LOCK_STALE_TIMEOUT_SEC = 240
 AUTO_SYNC_DEFAULT_MINUTES = 10
 AUTO_SYNC_MAX_MINUTES = 1440
 
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 GITHUB_REPO = "NtC0der/MineRelay"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
